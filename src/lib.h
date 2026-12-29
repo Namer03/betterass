@@ -12,6 +12,7 @@ struct ba_font_blob {
     char *name;
     char *data;
     int size;
+    bool borrowed;
 };
 
 struct ass_library {
@@ -31,11 +32,20 @@ enum ba_section {
 };
 
 struct ba_index {
-    int *order, *stacked, *rank;
+    int *order;
     long long *max_end;
-    int n, leaves;
+    int n, leaves, looked;
     uint64_t generation;
     bool checked;
+};
+
+// Signs that follow the picture are often written as a line for each frame, the same but
+// for \pos and \org. How fast such a line moves, script units per ms; 0 if it is not one.
+struct ba_motion {
+    struct ba_track_end *ends;  // the last line of each chain, by its hash
+    float (*speed)[2];
+    int n, cap;
+    uint64_t generation;
 };
 
 struct parser_priv {
@@ -61,6 +71,7 @@ struct parser_priv {
     uint64_t generation;
     pthread_mutex_t index_lock;
     struct ba_index index;
+    struct ba_motion motion;
     struct ba_unpacker *unpacker;
 };
 

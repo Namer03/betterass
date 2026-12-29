@@ -10,6 +10,13 @@ struct ba_bitmap {
     size_t room;
     struct ba_sketch *sketch;
     int part;
+    uint64_t serial;    // new for each bitmap of the process
+    uint8_t *flat;      // 16x16 blocks from the top left: 0 blank, 1 all 255, 2 other; or NULL
+    int flat_cols;
+    bool hollow;        // long runs of flat blocks are not written, see ba_bitmap_fill()
+    int by;             // 2 or 4: the pixels are of a picture that much smaller and one of
+                        // its pixels less on each side; w, h and the map are of the large one
+    size_t flat_room;   // then the map is not with them
 };
 
 struct ba_path {
@@ -22,6 +29,7 @@ struct ba_soft {
     double var_x, var_y;
     int level_x, level_y, passes;
     bool on;
+    bool quad;          // the last two levels are undone in one step
 };
 
 struct ba_plane {
@@ -31,6 +39,10 @@ struct ba_plane {
 };
 
 struct ba_scratch {
+    bool hollow;        // may leave them out
+    bool small;         // may leave the last enlarging out
+    uint8_t *cells;
+    size_t n_cells;
     struct ba_path path;
     float *acc;
     uint8_t *hit;
@@ -39,14 +51,16 @@ struct ba_scratch {
     uint16_t *blank;
     size_t n_blank;
     uint16_t *ring;
-    float *pts;
-    int cap_pts;
+    float *pts, *bounds;
+    int cap_pts, cap_bounds;
 };
 
 void ba_path_free(struct ba_path *p);
 bool ba_path_room(struct ba_path *p, int points, int ends);
-bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale);
+bool ba_path_lines(struct ba_path *out, const struct ba_outline *o);
+bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale, bool quick);
 bool ba_path_add(struct ba_path *out, const struct ba_path *p, double m[3][3]);
+void ba_bitmap_fill(const struct ba_bitmap *b);
 void ba_scratch_free(struct ba_scratch *s);
 
 static inline bool ba_bitmap_empty(const struct ba_bitmap *b)

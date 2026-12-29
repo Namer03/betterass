@@ -306,6 +306,10 @@ static void place_moving(struct ba_eval *s, const struct ba_op *op)
         ba_steady(s, t1);
     else if (t < t2)
         ba_unsteady(s);
+    if (t > t1 && t < t2 && !(s->evt & EVT_POSITIONED)) {
+        s->speed_x = fabs(op->move.x2 - op->move.x1) / ((double) t2 - t1);
+        s->speed_y = fabs(op->move.y2 - op->move.y1) / ((double) t2 - t1);
+    }
     double k = t <= t1 ? 0 : t >= t2 ? 1 :
                (double) (int32_t) ((uint32_t) t - t1) / (int32_t) ((uint32_t) t2 - t1);
     place(s, k * (op->move.x2 - op->move.x1) + op->move.x1,
@@ -576,6 +580,12 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
         .until = LLONG_MAX,
         .hidden_until = LLONG_MAX,
     };
+    const struct ba_motion *chain = &r->track->parser_priv->motion;
+    int number = event - r->track->events;
+    if (number >= 0 && number < chain->n) {
+        s->speed_x = chain->speed[number][0];
+        s->speed_y = chain->speed[number][1];
+    }
     start_effect(s);
     if (s->evt)
         ba_unsteady(s);
@@ -588,10 +598,13 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
     int last_effect = FX_NONE, anim = -1;
     double k = 1;
     long long until = s->until, anim_until = LLONG_MAX;
+    int32_t t = s->now - event->Start;
     for (uint32_t i = 0; i < prog->n_spans; i++) {
         const struct ba_span *span = &prog->spans[i];
         for (uint32_t j = 0; j < span->n_ops; j++) {
             const struct ba_op *op = &prog->ops[span->op + j];
+            if (t >= op->over)
+                continue;
             s->until = LLONG_MAX;
             if (op->anim != anim) {
                 anim = op->anim;

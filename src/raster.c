@@ -3,16 +3,21 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "neon.h"
+#include "num.h"
 #include "raster.h"
 #include "spare.h"
 #include "sys.h"
 
 #define ALIGN 64
 #define BAND_CELLS (1 << 16)
-#define BLUR_KEEP 0.8
+#define BLUR_KEEP 0.5
+#define HALF_FROM 0.4     // variance from which they are drawn at half of the size
+#define QUAD_FROM 2.5     // variance from which shapes are drawn at a quarter of the size
 #define SPILL 3
 #define EDGES 128
 #define MAX_PIECES 12
+#define STEEP 1.5f
 
 static int align_up(int v, int a)
 {
@@ -24,7 +29,13 @@ static void *alloc_aligned(size_t size)
     return ba_aligned_alloc(ALIGN, (size + ALIGN - 1) & ~(size_t) (ALIGN - 1));
 }
 
-bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
+static uint64_t next_serial(void)
+{
+    static uint64_t last = 1;
+    return __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
+}
+
+static bool alloc_bitmap(struct ba_bitmap *b, int x, int y, int w, int h, bool with_map)
 {
     *b = (struct ba_bitmap) {.x = x, .y = y};
     if (w <= 0 || h <= 0)
@@ -32,19 +43,54 @@ bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
     int stride = align_up(w, ALIGN);
     if (h > INT32_MAX / 2 / stride)
         return false;
-    b->px = ba_spare_get((size_t) stride * h, &b->room);
+    int cols = (w + 15) / 16;
+    size_t map = with_map ? (size_t) cols * ((h + 15) / 16) : 0;
+    b->px = ba_spare_get((size_t) stride * h + map, &b->room);
     if (!b->px)
         return false;
     b->w = w;
     b->h = h;
     b->stride = stride;
+    b->serial = next_serial();
+    b->flat = with_map ? b->px + (size_t) stride * h : NULL;
+    b->flat_cols = cols;
     return true;
+}
+
+bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
+{
+    return alloc_bitmap(b, x, y, w, h, false);
 }
 
 void ba_bitmap_free(struct ba_bitmap *b)
 {
+    if (b->by)
+        ba_spare_put(b->flat, b->flat_room);
     ba_spare_put(b->px, b->room);
     *b = (struct ba_bitmap) {0};
+}
+
+// Writes the flat blocks that were left out, for those who read pixels and not the map.
+static bool enlarge(struct ba_bitmap *b);
+
+void ba_bitmap_fill(const struct ba_bitmap *b)
+{
+    if (b->by && !enlarge((struct ba_bitmap *) b))
+        ba_bitmap_free((struct ba_bitmap *) b);
+    if (!b->hollow)
+        return;
+    for (int y = 0; y < b->h; y += 16) {
+        const uint8_t *row = b->flat + (size_t) (y / 16) * b->flat_cols;
+        int rows = b->h - y < 16 ? b->h - y : 16;
+        for (int c = 0, end; c < b->flat_cols; c = end) {
+            for (end = c + 1; end < b->flat_cols && row[end] == row[c];)
+                end++;
+            int x = 16 * c, n = (16 * end < b->w ? 16 * end : b->w) - x;
+            for (int k = 0; row[c] < 2 && k < rows; k++)
+                memset(b->px + (size_t) (y + k) * b->stride + x, row[c] ? 255 : 0, n);
+        }
+    }
+    ((struct ba_bitmap *) b)->hollow = false;
 }
 
 static float lesser(float a, float b)
@@ -73,6 +119,19 @@ static inline void add_cell(struct band *b, int y, int x, float a, float c)
     hit[(x + 1) >> 4] = 1;
 }
 
+// An edge that crosses the cells from x0 to before x1, `per` cell.
+static inline void add_run(struct band *b, int y, int x0, int x1, float per)
+{
+    float *row = b->acc + (size_t) y * b->stride;
+    row[x0] += per * 0.5f;
+    for (int x = x0 + 1; x < x1; x++)
+        row[x] += per;
+    row[x1] += per * 0.5f;
+    uint8_t *hit = b->hit + (size_t) y * b->hit_stride;
+    for (int i = x0 >> 4; i <= x1 >> 4; i++)
+        hit[i] = 1;
+}
+
 static inline void add_row(struct band *b, int y, float x0, float x1, float dy)
 {
     int i0 = x0, i1 = x1;
@@ -93,8 +152,8 @@ static inline void add_row(struct band *b, int y, float x0, float x1, float dy)
     float first = i0 + 1 - x0;
     float area = per * first * first * 0.5f;
     add_cell(b, y, i0, area, per * first - area);
-    for (int i = i0 + 1; i < i1; i++)
-        add_cell(b, y, i, per * 0.5f, per * 0.5f);
+    if (i1 > i0 + 1)
+        add_run(b, y, i0 + 1, i1, per);
     float last = x1 - i1;
     area = per * last * last * 0.5f;
     add_cell(b, y, i1, per * last - area, area);
@@ -188,6 +247,12 @@ INLINE ivec4 coverage(vec4 v)
 
 INLINE void resolve_block(uint8_t *dst, float *acc, vec4 *sum)
 {
+#ifdef BA_NEON
+    float32x4_t at;
+    memcpy(&at, sum, sizeof(at));
+    neon_resolve(dst, acc, &at);
+    memcpy(sum, &at, sizeof(at));
+#else
     typedef uint8_t bytes16 __attribute__((vector_size(16)));
     vec4 v[4], none = {0};
     memcpy(v, acc, sizeof(v));
@@ -199,6 +264,33 @@ INLINE void resolve_block(uint8_t *dst, float *acc, vec4 *sum)
     memcpy(dst, &out, sizeof(out));
     for (int i = 0; i < 4; i++)
         memcpy(acc + 4 * i, &none, sizeof(none));
+#endif
+}
+
+// n is a multiple of 8
+INLINE void fill_bytes(uint8_t *d, uint8_t level, int n)
+{
+    if (n > 1024) {
+        memset(d, level, n);
+        return;
+    }
+#ifdef BA_NEON
+    neon_fill(d, level, n);
+#else
+    typedef uint8_t bytes16 __attribute__((vector_size(16)));
+    bytes16 v = (bytes16) {0} + level;
+    int i = 0;
+    for (; i + 64 <= n; i += 64) {
+        memcpy(d + i, &v, 16);
+        memcpy(d + i + 16, &v, 16);
+        memcpy(d + i + 32, &v, 16);
+        memcpy(d + i + 48, &v, 16);
+    }
+    for (; i + 16 <= n; i += 16)
+        memcpy(d + i, &v, 16);
+    if (i < n)
+        memcpy(d + i, &v, 8);
+#endif
 }
 
 INLINE int skip_blocks(const uint8_t *hit, int i, int blocks)
@@ -221,7 +313,7 @@ KERNEL("avx2", void, resolve_rows, (struct ba_bitmap *out, const struct band *b,
         for (int i = 0; i < blocks; i++) {
             if (!hit[i]) {
                 int end = skip_blocks(hit, i, blocks);
-                memset(dst + 16 * i, coverage(sum)[0], 16 * (end - i));
+                fill_bytes(dst + 16 * i, coverage(sum)[0], 16 * (end - i));
                 i = end;
                 if (i == blocks)
                     break;
@@ -253,9 +345,10 @@ static bool band_room(struct ba_scratch *s, size_t acc, size_t hit)
     return s->acc && s->hit;
 }
 
+// What an edge adds to three cells next to each other, and where.
 struct step {
-    float a[EDGES], b[EDGES], c[EDGES];
-    int32_t y[EDGES], x[EDGES];
+    float v[EDGES][4];
+    int32_t at[EDGES];
 };
 
 struct edges {
@@ -270,7 +363,7 @@ struct edges {
 #define GREATER(a, b) PICK((a) > (b), a, b)
 
 INLINE void weigh_step(struct step *s, int i, const floats *x0, const floats *x1,
-                       const floats *dy, ints *hard)
+                       const floats *dy, const ints *row, ints *hard)
 {
     floats zero = {0}, tiny = zero + 1e-6f;
     floats lo = LESSER(*x0, *x1), hi = GREATER(*x0, *x1);
@@ -283,14 +376,24 @@ INLINE void weigh_step(struct step *s, int i, const floats *x0, const floats *x1
     floats first = PICK(right > 0, bent, plain);
     floats both = 1 - right * right * per;
     floats a = *dy * first, b = *dy * (both - first), c = *dy * (1 - both);
-    STORE(s->x + i, cell);
-    STORE(s->a + i, a);
-    STORE(s->b + i, b);
-    STORE(s->c + i, c);
+    cell += *row;
+    STORE(s->at + i, cell);
+#ifdef BA_NEON
+    vst4q_f32(s->v[i], ((float32x4x4_t) {{(float32x4_t) a, (float32x4_t) b,
+                                          (float32x4_t) c, (float32x4_t) zero}}));
+#else
+    for (int k = 0; k < LANES; k++) {
+        s->v[i + k][0] = a[k];
+        s->v[i + k][1] = b[k];
+        s->v[i + k][2] = c[k];
+        s->v[i + k][3] = 0;
+    }
+#endif
     *hard |= right > 1;
 }
 
-KERNEL("avx2", void, split_edges, (struct edges *restrict e, float w, float h, int n), (e, w, h, n))
+KERNEL("avx2", void, split_edges, (struct edges *restrict e, float w, float h, int stride, int n),
+       (e, w, h, stride, n))
 {
     floats zero = {0}, one = zero + 1, tiny = zero + 1e-6f;
     ints last = (ints) {0} + ((int32_t) h - 1);
@@ -317,31 +420,30 @@ KERNEL("avx2", void, split_edges, (struct edges *restrict e, float w, float h, i
         floats upper = dir * (turn - top), lower = dir * (bottom - turn);
         ints hard = ~((xmin >= 0) & (xmax <= w) & (top >= 0) & (bottom <= h) &
                       (bottom <= at + 2));
-        weigh_step(&e->step[0], i, &xt, &xm, &upper, &hard);
-        weigh_step(&e->step[1], i, &xm, &xb, &lower, &hard);
-        row = (ints) PICK(row < last, row, last);
-        next = (ints) PICK(next < last, next, last);
+        row = (ints) PICK(row < last, row, last) * stride;
+        next = (ints) PICK(next < last, next, last) * stride;
+        weigh_step(&e->step[0], i, &xt, &xm, &upper, &row, &hard);
+        weigh_step(&e->step[1], i, &xm, &xb, &lower, &next, &hard);
         STORE(e->hard + i, hard);
-        STORE(e->step[0].y + i, row);
-        STORE(e->step[1].y + i, next);
     }
 }
 
-static void add_step(struct band *b, const struct step *s, int i)
+INLINE void add_step(struct band *b, const struct step *s, int i)
 {
-    int x = s->x[i];
-    float *cell = b->acc + (size_t) s->y[i] * b->stride + x;
-    uint8_t *hit = b->hit + (size_t) s->y[i] * b->hit_stride;
-    cell[0] += s->a[i];
-    cell[1] += s->b[i];
-    cell[2] += s->c[i];
-    hit[x >> 4] = 1;
-    hit[(x + 2) >> 4] = 1;
+    int at = s->at[i];
+    float *cell = b->acc + at;
+    vec4 v, add;
+    memcpy(&v, cell, sizeof(v));
+    memcpy(&add, s->v[i], sizeof(add));
+    v += add;
+    memcpy(cell, &v, sizeof(v));
+    b->hit[at >> 4] = 1;    // rows are whole blocks
+    b->hit[(at + 2) >> 4] = 1;
 }
 
 static void add_pieces(struct band *b, struct edges *e, int n)
 {
-    split_edges(e, b->w, b->h, n);
+    split_edges(e, b->w, b->h, b->stride, n);
     for (int i = 0; i < n; i++) {
         if (e->hard[i]) {
             add_edge(b, e->x0[i], e->y0[i], e->x1[i], e->y1[i]);
@@ -350,6 +452,43 @@ static void add_pieces(struct band *b, struct edges *e, int n)
         add_step(b, &e->step[0], i);
         add_step(b, &e->step[1], i);
     }
+}
+
+// An edge inside the band that moves sideways by at most STEEP cells per row,
+// some rows at a time.
+KERNEL("avx2", void, add_steep, (struct band *b, const float *p, float dir), (b, p, dir))
+{
+    float x0 = p[0], y0 = p[1], x1 = p[2], y1 = p[3], slope = (x1 - x0) / (y1 - y0);
+    int row = y0, rows = ceilf(y1) - row;
+    floats zero = {0}, start = zero + x0, up = zero + y0, down = zero + y1;
+    floats low = zero + lesser(x0, x1), high = zero + greater(x0, x1), at;
+    ints line;
+    for (int k = 0; k < LANES; k++) {
+        at[k] = row + k;
+        line[k] = (row + k) * b->stride;
+    }
+    struct step s;
+    for (int i = 0; i < rows; i += LANES) {
+        floats top = GREATER(at, up), next = at + 1, bottom = LESSER(next, down);
+        floats xa = start + (top - y0) * slope, xb = start + (bottom - y0) * slope;
+        xa = GREATER(xa, low);
+        xa = LESSER(xa, high);
+        xb = GREATER(xb, low);
+        xb = LESSER(xb, high);
+        floats dy = (bottom - top) * dir;
+        ints hard = {0};
+        weigh_step(&s, 0, &xa, &xb, &dy, &line, &hard);
+        for (int k = 0; k < LANES && i + k < rows; k++)
+            add_step(b, &s, k);
+        at += LANES;
+        line += LANES * b->stride;
+    }
+}
+
+static bool is_steep(const struct band *b, const float *p)
+{
+    return p[1] >= 0 && p[3] <= b->h && lesser(p[0], p[2]) >= 0 && greater(p[0], p[2]) <= b->w &&
+           fabsf(p[2] - p[0]) <= STEEP * (p[3] - p[1]);
 }
 
 static int cut_edge(struct edges *out, int n, const struct edges *e, int i, int pieces)
@@ -370,11 +509,21 @@ static int cut_edge(struct edges *out, int n, const struct edges *e, int i, int 
 static void add_edges(struct band *b, struct edges *e, struct edges *cut, int n)
 {
     int n_cut = 0;
-    split_edges(e, b->w, b->h, n);
+    split_edges(e, b->w, b->h, b->stride, n);
     for (int i = 0; i < n; i++) {
         if (!e->hard[i]) {
             add_step(b, &e->step[0], i);
             add_step(b, &e->step[1], i);
+            continue;
+        }
+        bool turn = e->y0[i] > e->y1[i];
+        const float down[4] = {
+            turn ? e->x1[i] : e->x0[i], turn ? e->y1[i] : e->y0[i],
+            turn ? e->x0[i] : e->x1[i], turn ? e->y0[i] : e->y1[i],
+        };
+        if (is_steep(b, down)) {
+            if (down[1] < down[3])
+                add_steep(b, down, turn ? -1 : 1);
             continue;
         }
         float reach = greater(fabsf(e->x1[i] - e->x0[i]), fabsf(e->y1[i] - e->y0[i]));
@@ -424,32 +573,6 @@ static int drop_unseen(struct edges *e, float w, float h, int n)
     return kept;
 }
 
-static void add_path(struct band *band, const struct ba_path *p, float dx, float dy, bool cut_off)
-{
-    struct edges e, cut;
-    for (int from = 0, c = 0; from < p->n; from += EDGES) {
-        int n = p->n - from < EDGES ? p->n - from : EDGES;
-        subtract(e.x1, p->x + from, dx, n);
-        subtract(e.y1, p->y + from, dy, n);
-        memcpy(e.x0 + 1, e.x1, (n - 1) * sizeof(float));
-        memcpy(e.y0 + 1, e.y1, (n - 1) * sizeof(float));
-        e.x0[0] = from ? p->x[from - 1] - dx : 0;
-        e.y0[0] = from ? p->y[from - 1] - dy : 0;
-        for (; c < p->n_ends; c++) {
-            int start = c ? p->end[c - 1] : 0;
-            if (start >= from + n)
-                break;
-            if (start < from || start == p->end[c])
-                continue;
-            e.x0[start - from] = p->x[p->end[c] - 1] - dx;
-            e.y0[start - from] = p->y[p->end[c] - 1] - dy;
-        }
-        if (cut_off)
-            n = drop_unseen(&e, band->w, band->h, n);
-        add_edges(band, &e, &cut, n);
-    }
-}
-
 KERNEL("avx2", void, extent, (const float *v, int n, float *low, float *high), (v, n, low, high))
 {
     floats lo, hi, at;
@@ -475,6 +598,61 @@ KERNEL("avx2", void, extent, (const float *v, int n, float *low, float *high), (
     }
 }
 
+// Lowest and highest x and y of each closed line of a path.
+static const float *line_bounds(struct ba_scratch *s)
+{
+    const struct ba_path *p = &s->path;
+    if (p->n_ends > s->cap_bounds) {
+        free(s->bounds);
+        s->bounds = malloc(8 * sizeof(float) * p->n_ends);
+        s->cap_bounds = s->bounds ? 2 * p->n_ends : 0;
+    }
+    if (!s->bounds)
+        return NULL;
+    for (int c = 0, from = 0; c < p->n_ends; from = p->end[c++]) {
+        float *b = s->bounds + 4 * c;
+        extent(p->x + from, p->end[c] - from, &b[0], &b[2]);
+        extent(p->y + from, p->end[c] - from, &b[1], &b[3]);
+    }
+    return s->bounds;
+}
+
+// box: the lines' bounds if some may be outside of the band, or NULL
+static void add_path(struct band *band, const struct ba_path *p, float dx, float dy, bool cut_off,
+                     const float *box)
+{
+    struct edges e, cut;
+    int n = 0;
+    for (int c = 0, from = 0; c < p->n_ends; from = p->end[c++]) {
+        int to = p->end[c];
+        const float *b = box ? box + 4 * c : NULL;
+        if (from == to || (b && (b[3] <= dy || b[1] >= dy + band->h || b[0] >= dx + band->w)))
+            continue;
+        float x = p->x[to - 1] - dx, y = p->y[to - 1] - dy;
+        for (int i = from, some; i < to; i += some) {
+            some = to - i < EDGES - n ? to - i : EDGES - n;
+            subtract(e.x1 + n, p->x + i, dx, some);
+            subtract(e.y1 + n, p->y + i, dy, some);
+            e.x0[n] = x;
+            e.y0[n] = y;
+            memcpy(e.x0 + n + 1, e.x1 + n, (some - 1) * sizeof(float));
+            memcpy(e.y0 + n + 1, e.y1 + n, (some - 1) * sizeof(float));
+            n += some;
+            x = e.x1[n - 1];
+            y = e.y1[n - 1];
+            if (n < EDGES)
+                continue;
+            if (cut_off)
+                n = drop_unseen(&e, band->w, band->h, n);
+            add_edges(band, &e, &cut, n);
+            n = 0;
+        }
+    }
+    if (cut_off)
+        n = drop_unseen(&e, band->w, band->h, n);
+    add_edges(band, &e, &cut, n);
+}
+
 void ba_path_bounds(const struct ba_path *p, float b[4])
 {
     extent(p->x, p->n, &b[0], &b[2]);
@@ -497,17 +675,19 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
     int rows = BAND_CELLS / band.stride;
     rows = rows < 16 ? 16 : rows;
     rows = rows > b->h ? b->h : rows;
-    if (!band_room(s, (size_t) rows * band.stride, (size_t) rows * band.hit_stride)) {
+    if (!band_room(s, (size_t) rows * band.stride + 4, (size_t) rows * band.hit_stride)) {
         ba_bitmap_free(b);
         return false;
     }
     band.acc = s->acc;
     band.hit = s->hit;
+    bool inside = at[0] >= x0 && at[1] >= y0 && at[2] <= x1 && at[3] <= y1;
+    const float *box = s->path.n_ends > 1 && !(inside && rows >= b->h) ? line_bounds(s) : NULL;
     for (int y = 0; y < b->h; y += rows) {
         band.h = b->h - y < rows ? b->h - y : rows;
         bool cut_off = at[0] < x0 || at[1] < y0 + y || at[2] > x1 ||
                        at[3] > y0 + y + band.h;
-        add_path(&band, &s->path, x0, y0 + y, cut_off);
+        add_path(&band, &s->path, x0, y0 + y, cut_off, box);
         resolve_rows(b, &band, y);
     }
     return true;
@@ -569,6 +749,8 @@ bool ba_bitmap_within(const struct ba_bitmap *a, const struct ba_bitmap *b, int 
 {
     if (!a->px)
         return true;
+    ba_bitmap_fill(a);
+    ba_bitmap_fill(b);
     if (!b->px || a->x < b->x || a->y < b->y || a->x + a->w > b->x + b->w ||
         a->y + a->h > b->y + b->h)
         return false;
@@ -584,8 +766,11 @@ void ba_bitmap_max(struct ba_bitmap *dst, const struct ba_bitmap *src)
     struct overlap o;
     if (!dst->px || !src->px || !intersect(&o, dst, src, 0, 0))
         return;
+    ba_bitmap_fill(dst);
+    ba_bitmap_fill(src);
     for (int y = o.y0; y < o.y1; y++)
         max_row(pixel(dst, o.x0, y), pixel(src, o.x0, y), o.x1 - o.x0);
+    dst->flat = NULL;
 }
 
 void ba_bitmap_cut(struct ba_bitmap *dst, const struct ba_bitmap *hole)
@@ -593,8 +778,14 @@ void ba_bitmap_cut(struct ba_bitmap *dst, const struct ba_bitmap *hole)
     struct overlap o;
     if (!dst->px || !hole->px || !intersect(&o, dst, hole, 0, 0))
         return;
+    ba_bitmap_fill(dst);
+    ba_bitmap_fill(hole);
     for (int y = o.y0; y < o.y1; y++)
         cut_row(pixel(dst, o.x0, y), pixel(hole, o.x0, y), o.x1 - o.x0);
+    // what was blank still is
+    int blocks = dst->flat ? dst->flat_cols * ((dst->h + 15) / 16) : 0;
+    for (int i = 0; i < blocks; i++)
+        dst->flat[i] = dst->flat[i] ? 2 : 0;
 }
 
 bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
@@ -602,6 +793,8 @@ bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
 {
     struct overlap o = {0};
     bool hit = a->px && clip->px && intersect(&o, a, clip, dx, dy);
+    ba_bitmap_fill(a);
+    ba_bitmap_fill(clip);
     if (inverse) {
         if (!ba_bitmap_alloc(out, a->x, a->y, a->w, a->h))
             return false;
@@ -618,8 +811,9 @@ bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
 
 bool ba_bitmap_shift(struct ba_bitmap *out, const struct ba_bitmap *src, double dx, double dy)
 {
-    int ix = floor(dx), iy = floor(dy);
-    int fx = lrint((dx - ix) * 128), fy = lrint((dy - iy) * 128);
+    ba_bitmap_fill(src);
+    int ix = ba_floor(dx), iy = ba_floor(dy);
+    int fx = ba_lrint((dx - ix) * 128), fy = ba_lrint((dy - iy) * 128);
     if (!ba_bitmap_alloc(out, src->x + ix, src->y + iy, src->px ? src->w + 1 : 0, src->h + 1))
         return false;
     int w00 = (128 - fx) * (128 - fy), w10 = fx * (128 - fy);
@@ -691,36 +885,27 @@ INLINE void grow_row(uint16_t *restrict d, const uint16_t *restrict s, int n)
     }
 }
 
-INLINE uint16_t weigh_pair(const uint16_t *a, const uint16_t *b, uint16_t w, int i)
+INLINE uint16_t weigh_one(uint16_t v, int16_t w)
 {
-    return (uint32_t) (uint16_t) (a[i] + b[i]) * w >> 16;
+    return (((int32_t) (int16_t) v * w >> 14) + 1) >> 1;
 }
 
-INLINE void weigh(uint16_t *restrict d, const uint16_t *const *at, const uint16_t *w,
-                  int r, int n)
+// Levels are below 1 << 14, so two of them fit in 15 bits. The weights add up to 1 << 15.
+INLINE void weigh(uint16_t *restrict d, const uint16_t *const *at, const int16_t *w, int r, int n)
 {
-    const uint16_t *const *a = at, *const *b = at;
-    uint16_t bias = (r + 1) / 2, mid = w[0];
-    int t = r & 1 ? 1 : 2;
     n = align_up(n, 32);
-    if (r & 1) {
-        const uint16_t *restrict c = at[0], *restrict a1 = a[-1], *restrict b1 = b[1];
+#ifdef BA_NEON
+    neon_weigh(d, at, w, r, n);
+#else
+    const uint16_t *restrict c = at[0];
+    for (int i = 0; i < n; i++)
+        d[i] = weigh_one(c[i], w[0]);
+    for (int t = 1; t <= r; t++) {
+        const uint16_t *restrict a = at[-t], *restrict b = at[t];
         for (int i = 0; i < n; i++)
-            d[i] = ((uint32_t) c[i] * mid >> 16) + bias + weigh_pair(a1, b1, w[1], i);
-    } else {
-        const uint16_t *restrict c = at[0];
-        const uint16_t *restrict a1 = a[-1], *restrict b1 = b[1];
-        const uint16_t *restrict a2 = a[-2], *restrict b2 = b[2];
-        for (int i = 0; i < n; i++)
-            d[i] = ((uint32_t) c[i] * mid >> 16) + bias + weigh_pair(a1, b1, w[1], i) +
-                   weigh_pair(a2, b2, w[2], i);
+            d[i] += weigh_one(a[i] + b[i], w[t]);
     }
-    for (t++; t <= r; t += 2) {
-        const uint16_t *restrict a1 = a[-t], *restrict b1 = b[t];
-        const uint16_t *restrict a2 = a[-t - 1], *restrict b2 = b[t + 1];
-        for (int i = 0; i < n; i++)
-            d[i] += weigh_pair(a1, b1, w[t], i) + weigh_pair(a2, b2, w[t + 1], i);
-    }
+#endif
 }
 
 static void clear_edges(const struct ba_plane *p)
@@ -731,18 +916,29 @@ static void clear_edges(const struct ba_plane *p)
     }
 }
 
-static int make_kernel(uint16_t *w, double var)
+// exp(-i * i / (2 * var)) for 0 to n, each from the one before.
+static void bell(double *g, int n, double var)
+{
+    double q = exp(-1 / (2 * var)), step = q, twice = q * q;
+    g[0] = 1;
+    for (int i = 1; i <= n; i++, step *= twice)
+        g[i] = g[i - 1] * step;
+}
+
+static int make_kernel(int16_t *w, double var)
 {
     int r = ceil(3 * sqrt(var));
     double g[32], sum = 1;
     r = r < 1 ? 1 : r > 30 ? 30 : r;
-    g[0] = 1;
-    for (int i = 1; i <= r; i++) {
-        g[i] = exp(-i * i / (2 * var));
+    bell(g, r, var);
+    for (int i = 1; i <= r; i++)
         sum += 2 * g[i];
+    int mid = 1 << 15;
+    for (int i = 1; i <= r; i++) {
+        w[i] = ba_lrint(g[i] / sum * (1 << 15));
+        mid -= 2 * w[i];
     }
-    for (int i = 0; i <= r; i++)
-        w[i] = lrint(fmin(g[i] / sum * 65536, 65535));
+    w[0] = mid < INT16_MAX ? mid : INT16_MAX;
     return r;
 }
 
@@ -872,7 +1068,7 @@ KERNEL("avx2", bool, grow_out, (struct blur *b, struct ba_bitmap *out), (b, out)
 }
 
 struct kernel {
-    uint16_t w[36];
+    int16_t w[36];
     int r;
 };
 
@@ -882,7 +1078,9 @@ struct image {
 };
 
 #define LANE 32
-#define BLOCK 64
+#define BLOCK 32
+#define MIXED -1
+#define REPEAT -2
 #define STRIP 512
 #define ROW (STRIP + 128)
 #define RING 64
@@ -897,6 +1095,7 @@ struct strip {
     int x, n, w, h, blocks;
     bool track;
     int runs[STRIP / BLOCK];
+    int flat[STRIP / BLOCK + 2], calm[STRIP / BLOCK];
 };
 
 static uint16_t *ring_row(const struct strip *s, int y)
@@ -906,31 +1105,50 @@ static uint16_t *ring_row(const struct strip *s, int y)
 
 INLINE bool same_bytes(const uint8_t *restrict a, const uint8_t *restrict b, int n)
 {
+#ifdef BA_NEON
+    if (n == BLOCK)
+        return neon_same32(a, b);
+#endif
     uint8_t odd = 0;
     for (int i = 0; i < n; i++)
         odd |= a[i] ^ b[i];
     return !odd;
 }
 
-INLINE void compare_above(const struct strip *s, int y, bool *same, int blocks)
+INLINE int level_in(const uint8_t *restrict px, int n)
+{
+#ifdef BA_NEON
+    if (n == BLOCK)
+        return neon_level32(px) ? px[0] : MIXED;
+#endif
+    uint8_t first = px[0], odd = 0;
+    for (int i = 0; i < n; i++)
+        odd |= px[i] ^ first;
+    return odd ? MIXED : first;
+}
+
+// Which blocks of a row have one level, and which repeat the row above.
+INLINE void look_at_row(struct strip *s, int y, bool *same, int blocks)
 {
     const struct ba_bitmap *b = s->in->b;
     int row = y - s->in->y, left = s->in->x - s->x;
-    if (row < 0 || row > b->h || !y) {
-        memset(same, y > 0, blocks);
-        return;
-    }
-    const uint8_t *px = row < b->h ? b->px + (size_t) row * b->stride : NULL;
-    const uint8_t *above = row ? b->px + (size_t) (row - 1) * b->stride : NULL;
+    const uint8_t *px = row >= 0 && row < b->h ? b->px + (size_t) row * b->stride : NULL;
+    const uint8_t *above = row > 0 && row <= b->h ? b->px + (size_t) (row - 1) * b->stride : NULL;
     for (int i = 0; i < blocks; i++) {
-        int from = (i - 1) * BLOCK - left, to = from + BLOCK;
-        if (from >= 0 && to <= b->w && px && above) {
-            same[i] = same_bytes(px + from, above + from, BLOCK);
-            continue;
+        int start = (i - 1) * BLOCK - left, end = start + BLOCK, was = s->flat[i], now = 0;
+        int from = start > 0 ? start : 0, to = end < b->w ? end : b->w;
+        if (px && from < to) {
+            now = from == start && to == end ? level_in(px + from, BLOCK) :
+                                               level_in(px + from, to - from);
+            if (to - from < BLOCK && now)
+                now = MIXED;
         }
-        from = from > 0 ? from : 0;
-        to = to < b->w ? to : b->w;
-        same[i] = from >= to || (px && above && same_bytes(px + from, above + from, to - from));
+        s->flat[i] = now;
+        same[i] = y && was == now;
+        if (same[i] && now == MIXED)
+            same[i] = above && (from == start && to == end ?
+                                same_bytes(px + from, above + from, BLOCK) :
+                                same_bytes(px + from, above + from, to - from));
     }
 }
 
@@ -985,15 +1203,26 @@ INLINE void down(const struct strip *s, int y, int from, int n, bool still)
         v = sum;
     }
     if (s->out)
+#ifdef BA_NEON
+        neon_narrow(s->out->px + (size_t) y * s->out->stride + s->x + from, v, align_up(n, LANE));
+#else
         narrow(s->out->px + (size_t) y * s->out->stride + s->x + from, v, align_up(n, LANE));
+#endif
     else
         memcpy(plane_row(s->b->p, y) + s->x + from, v, 2 * n);
 }
 
-INLINE int run_end(const bool *same, int i, int blocks)
+INLINE void fill(uint16_t *restrict d, uint16_t v, int n)
+{
+    n = align_up(n, LANE);
+    for (int i = 0; i < n; i++)
+        d[i] = v;
+}
+
+INLINE int run_end(const int *how, int i, int blocks)
 {
     int end = i + 1;
-    while (end < blocks && same[end] == same[i])
+    while (end < blocks && how[end] == how[i])
         end++;
     return end;
 }
@@ -1011,20 +1240,27 @@ INLINE void filter_row(struct strip *s, int y)
         return;
     }
     bool same[STRIP / BLOCK + 2];
-    int moved = 0;
-    compare_above(s, y, same, s->blocks + 2);
+    int how[STRIP / BLOCK], moved = 0;
+    look_at_row(s, y, same, s->blocks + 2);
     for (int i = 0; i < s->blocks; i++) {
+        const int *flat = &s->flat[i];
         same[i] = same[i] && same[i + 1] && same[i + 2];
         s->runs[i] = same[i] ? s->runs[i] + 1 : 1;
-        moved += !same[i];
+        bool even = flat[1] != MIXED && flat[0] == flat[1] && flat[2] == flat[1];
+        s->calm[i] = !even ? 0 : same[i] || (!y && !flat[1]) ? s->calm[i] + 1 : 1;
+        how[i] = even ? flat[1] : same[i] ? REPEAT : MIXED;
+        moved += how[i] == MIXED;
     }
     const uint16_t *line = moved ? source_row(s, y) : NULL;
     for (int i = 0, end; i < s->blocks; i = end) {
-        end = run_end(same, i, s->blocks);
-        if (same[i])
-            memcpy(d + i * BLOCK, ring_row(s, y - 1) + i * BLOCK, 2 * span(s, i, end));
+        end = run_end(how, i, s->blocks);
+        int from = i * BLOCK, n = span(s, i, end);
+        if (how[i] == MIXED)
+            across(s, d, line, from, n);
+        else if (how[i] == REPEAT)
+            memcpy(d + from, ring_row(s, y - 1) + from, 2 * n);
         else
-            across(s, d, line, i * BLOCK, span(s, i, end));
+            fill(d + from, how[i] << 6, n);
     }
 }
 
@@ -1035,23 +1271,44 @@ INLINE void finish_row(const struct strip *s, int y)
         down(s, y, 0, s->n, false);
         return;
     }
-    bool still[STRIP / BLOCK], inside = y >= r && y + r < s->h;
-    for (int i = 0; i < s->blocks; i++)
-        still[i] = inside && s->runs[i] > 2 * r;
+    int how[STRIP / BLOCK];
+    bool inside = y >= r && y + r < s->h;
+    for (int i = 0; i < s->blocks; i++) {
+        how[i] = s->calm[i] > 2 * r ? s->flat[i + 1] :
+                 inside && s->runs[i] > 2 * r ? REPEAT : MIXED;
+    }
     for (int i = 0, end; i < s->blocks; i = end) {
-        end = run_end(still, i, s->blocks);
-        down(s, y, i * BLOCK, span(s, i, end), still[i]);
+        end = run_end(how, i, s->blocks);
+        int from = i * BLOCK, n = span(s, i, end);
+        if (how[i] < 0)
+            down(s, y, from, n, how[i] == REPEAT);
+        else if (s->out)
+            memset(s->out->px + (size_t) y * s->out->stride + s->x + from, how[i], n);
+        else
+            fill(plane_row(s->b->p, y) + s->x + from, how[i] << 6, n);
+    }
+}
+
+// Below the image all is blank.
+INLINE void pass_end(struct strip *s)
+{
+    for (int i = 0; i < s->blocks; i++) {
+        s->runs[i] = 0;
+        s->calm[i] = s->calm[i] && !s->flat[i + 1] ? s->calm[i] + 1 : 0;
     }
 }
 
 KERNEL("avx2", void, filter_strip, (struct strip *s), (s))
 {
     int r = s->ky->r;
+    memset(s->flat, 0, sizeof(s->flat));
+    for (int i = 0; i < s->blocks; i++)
+        s->calm[i] = r;
     for (int y = 0; y < s->h + r; y++) {
         if (y < s->h)
             filter_row(s, y);
-        else
-            memset(s->runs, 0, sizeof(s->runs));
+        else if (s->track)
+            pass_end(s);
         if (y >= r)
             finish_row(s, y - r);
     }
@@ -1119,7 +1376,23 @@ static int pick_level(double *var)
     return level;
 }
 
-struct ba_soft ba_soft(double var_x, double var_y, int be)
+static void aim_quad(struct ba_soft *s, double var_x, double var_y)
+{
+    int level = s->level_x > 2 ? s->level_x : 2;
+    if (s->passes || var_x < QUAD_FROM || var_y < QUAD_FROM ||
+        level != (s->level_y > 2 ? s->level_y : 2))
+        return;
+    double scale = 1 << 2 * level;
+    // of pixels of that size, of each doubling and of the last step
+    double own = (scale - 1) / 12 + (scale - 16) / 4 + 2.5;
+    s->quad = true;
+    s->level_x = s->level_y = level;
+    s->var_x = fmax(var_x - own, 0) / scale;
+    s->var_y = fmax(var_y - own, 0) / scale;
+}
+
+struct ba_soft ba_soft(double var_x,
+ double var_y, int be)
 {
     struct ba_soft s = {.passes = be > 4 ? 0 : be};
     if (be > 4) {
@@ -1127,10 +1400,17 @@ struct ba_soft ba_soft(double var_x, double var_y, int be)
         var_y += be * 0.5;
     }
     s.on = var_x >= 1e-3 || var_y >= 1e-3 || be;
+    double full_x = var_x, full_y = var_y;
     s.level_x = pick_level(&var_x);
     s.level_y = pick_level(&var_y);
+    if (!be && !s.level_x && !s.level_y && var_x >= HALF_FROM && var_y >= HALF_FROM) {
+        s.level_x = s.level_y = 1;
+        var_x = fmax(var_x - 1, 0) / 4;
+        var_y = fmax(var_y - 1, 0) / 4;
+    }
     s.var_x = var_x;
     s.var_y = var_y;
+    aim_quad(&s, full_x, full_y);
     return s;
 }
 
@@ -1160,12 +1440,633 @@ bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect cr
     return ba_raster(s, b, ba_soft_crop(crop, soft));
 }
 
+/*
+ * Blurs that need no scaling, cell by cell.
+ *
+ * Big shapes are flat nearly everywhere, and a pixel with only 0 or only 255
+ * around it keeps its value. So only the 8x8 cells near an edge are filtered.
+ */
+#define CELL 8
+#define CELL_TAPS 4
+#define BLANK 1
+#define FULL 2
+#define EDGE 3
+
+struct taps {
+    uint8_t w[CELL_TAPS + 1];
+    int r;
+};
+
+// As few taps as change no pixel by more than 2 of 255.
+static bool make_taps(struct taps *k, double var)
+{
+    *k = (struct taps) {0};
+    if (var < 1e-3)
+        return true;
+    double g[21], sum = 0, left = 0;
+    bell(g, 20, var);
+    for (int i = 20; i >= 0; i--)
+        sum += i ? 2 * g[i] : g[i];
+    int r = 20;
+    while (r > 0 && left + g[r] <= sum / 128)
+        left += g[r--];
+    if (r > CELL_TAPS)
+        return false;
+    int total = 0;
+    for (int i = 1; i <= r; i++) {
+        k->w[i] = ba_lrint(256 * g[i] / (sum - 2 * left));
+        total += k->w[i];
+    }
+    k->w[0] = r ? 256 - 2 * total : 0;
+    k->r = r;
+    return true;
+}
+
+INLINE void weigh8(uint8_t *restrict d, const uint8_t *restrict s, ptrdiff_t step,
+                   const uint8_t *w, int r, int n)
+{
+#ifdef BA_NEON
+    neon_weigh8(d, s, step, w, r, n);
+#else
+    for (int i = 0; i < n; i += 16) {
+        uint16_t sum[16];
+        const uint8_t *c = s + r * step + i;
+        for (int j = 0; j < 16; j++)
+            sum[j] = c[j] * w[0] + 128;
+        for (int t = 1; t <= r; t++) {
+            const uint8_t *a = c - t * step, *b = c + t * step;
+            for (int j = 0; j < 16; j++)
+                sum[j] += ((a[j] + b[j] + (t & 1)) >> 1) * 2 * w[t];
+        }
+        for (int j = 0; j < 16; j++)
+            d[i + j] = sum[j] >> 8;
+    }
+#endif
+}
+
+INLINE void weigh_line(uint8_t *restrict d, const uint8_t *restrict s, ptrdiff_t step,
+                       const struct taps *k, int n)
+{
+    switch (k->r) {
+    case 0: memcpy(d, s, n); break;
+    case 1: weigh8(d, s, step, k->w, 1, n); break;
+    case 2: weigh8(d, s, step, k->w, 2, n); break;
+    case 3: weigh8(d, s, step, k->w, 3, n); break;
+    case 4: weigh8(d, s, step, k->w, 4, n); break;
+    }
+}
+
+INLINE void classify8(uint8_t *cls, const uint8_t *px, ptrdiff_t stride, int rows)
+{
+#ifdef BA_NEON
+    neon_classify(cls, px, stride, rows);
+#else
+    uint64_t any[8] = {0}, all[8];
+    memset(all, 255, sizeof(all));
+    for (int y = 0; y < rows; y++) {
+        uint64_t v[8];
+        memcpy(v, px + y * stride, sizeof(v));
+        for (int i = 0; i < 8; i++) {
+            any[i] |= v[i];
+            all[i] &= v[i];
+        }
+    }
+    for (int i = 0; i < 8; i++)
+        cls[i] = (all[i] != ~UINT64_C(0) ? BLANK : 0) | (any[i] ? FULL : 0);
+#endif
+}
+
+// What a row of cells holds. Outside the bitmap all is blank.
+INLINE void classify_row(uint8_t *restrict cls, const struct ba_bitmap *b, int row, int cols)
+{
+    int y = row * CELL, used = (b->w + CELL - 1) / CELL, end = align_up(used, 8);
+    if (y >= b->h) {
+        memset(cls, BLANK, cols);
+        return;
+    }
+    int rows = b->h - y < CELL ? b->h - y : CELL;
+    for (int c = 0; c < used; c += 8)
+        classify8(cls + c, b->px + (size_t) y * b->stride + c * CELL, b->stride, rows);
+    if (b->w % CELL)
+        cls[used - 1] |= BLANK;
+    if (rows < CELL) {
+        for (int c = 0; c < used; c++)
+            cls[c] |= BLANK;
+    }
+    memset(cls + used, BLANK, (end > cols ? end : cols) - used);
+}
+
+INLINE int cells_end(const uint8_t *act, int c, int cols)
+{
+    uint64_t v, same = act[c] * UINT64_C(0x0101010101010101);
+    int end = c + 1;
+    while (end + 8 <= cols && (memcpy(&v, act + end, 8), v == same))
+        end += 8;
+    while (end < cols && act[end] == act[c])
+        end++;
+    return end;
+}
+
+INLINE void fill_cells(uint8_t *restrict d, int stride, int rows, int n, uint8_t level)
+{
+    for (int y = 0; y < rows; y++)
+        fill_bytes(d + (size_t) y * stride, level, n);
+}
+
+struct cells {
+    const struct ba_bitmap *in;
+    struct ba_bitmap *out;
+    struct taps kx, ky;
+    uint8_t *line, *rows;
+    size_t row_size;
+    uint8_t *map;       // classes of the cells of `out`, or NULL
+    int map_cols;
+};
+
+// n pixels from x0 on, of the rows y0 to y1. Pixel (x, y) reads the input
+// from (x - 2 * kx.r, y - 2 * ky.r) to (x, y).
+INLINE void filter_cells(const struct cells *s, int x0, int n, int y0, int y1)
+{
+    const struct ba_bitmap *in = s->in;
+    int rx = s->kx.r, ry = s->ky.r, left = x0 - 2 * rx, top = y0 - 2 * ry;
+    int from = left > 0 ? left : 0, to = x0 + n < in->w ? x0 + n : in->w;
+    int len = to > from ? to - from : 0;
+    uint8_t *line = s->line, *d = s->out->px + (size_t) y0 * s->out->stride + x0;
+    const uint8_t *src = in->px + (ptrdiff_t) top * in->stride + from;
+    ptrdiff_t step = in->stride;
+    if (len && (top < 0 || y1 > in->h)) {
+        for (int y = top; y < y1; y++, src += step) {
+            uint8_t *row = s->rows + (y - top) * s->row_size;
+            if (y < 0 || y >= in->h)
+                memset(row, 0, align_up(len, 16));
+            else
+                memcpy(row, src, len);
+        }
+        src = s->rows;
+        step = s->row_size;
+    }
+    memset(line, 0, from - left);
+    for (int y = y0; y < y1; y++, src += step, d += s->out->stride) {
+        if (len)
+            weigh_line(line + from - left, src, step, &s->ky, align_up(len, 16));
+        if (x0 + n > from + len)
+            memset(line + from - left + len, 0, x0 + n - from - len);
+        weigh_line(d, line, 1, &s->kx, align_up(n, 16));
+    }
+}
+
+KERNEL("avx2", void, blur_rows, (const struct cells *s, uint8_t *mem, int size), (s, mem, size))
+{
+    struct ba_bitmap *out = s->out;
+    int cols = (out->w + CELL - 1) / CELL;
+    // with a blank cell to the left of each row
+    uint8_t *now = mem + 1, *above = now + size, *act = above + size;
+    memset(mem, BLANK, 3 * (size_t) size);
+    for (int y0 = 0; y0 < out->h; y0 += CELL) {
+        uint8_t *swap = above;
+        above = now;
+        now = swap;
+        classify_row(now, s->in, y0 / CELL, cols);
+        for (int c = 0; c < cols; c++)
+            act[c] = now[c] | now[c - 1] | above[c] | above[c - 1];
+        if (s->map)
+            memcpy(s->map + (size_t) (y0 / CELL) * s->map_cols, act, cols);
+        act[cols] = act[cols - 1];
+        uint8_t *restrict map = out->flat + (size_t) (y0 / 16) * out->flat_cols;
+        if (y0 % 16 == 0)
+            memset(map, 0, out->flat_cols);
+        for (int c = 0; c < out->flat_cols; c++)
+            map[c] |= act[2 * c] | act[2 * c + 1];
+        if (y0 % 16 || y0 + CELL >= out->h) {
+            for (int c = 0; c < out->flat_cols; c++)
+                map[c] -= map[c] > 0;
+        }
+        int y1 = y0 + CELL < out->h ? y0 + CELL : out->h;
+        uint8_t *d = out->px + (size_t) y0 * out->stride;
+        for (int c = 0, end; c < cols; c = end) {
+            end = cells_end(act, c, cols);
+            if (act[c] != EDGE) {
+                uint8_t level = act[c] == FULL ? 255 : 0;
+                if (end - c == cols)
+                    memset(d, level, (size_t) (y1 - y0) * out->stride);
+                else
+                    fill_cells(d + c * CELL, out->stride, y1 - y0, (end - c) * CELL, level);
+                continue;
+            }
+            while (end + 1 < cols && act[end + 1] == EDGE)     // a lone flat cell is no gain
+                end = cells_end(act, end + 1, cols);
+            // written in steps of 16, which must not run into the next line
+            int x0 = c * CELL, n = (end - c) * CELL;
+            int over = x0 + align_up(n, 16) > out->stride ? CELL : 0;
+            filter_cells(s, x0 - over, n + over, y0, y1);
+        }
+    }
+}
+
+// Two rows of twice the width for each row y0 to y1, from x0 on.
+INLINE void double_run(const struct cells *s, struct ba_bitmap *big, int x0, int n, int y0, int y1)
+{
+    const struct ba_bitmap *in = s->out;
+    uint16_t *mix = (uint16_t *) s->rows + 16;
+    int from = x0 ? x0 - 1 : 0, to = x0 + n < in->w ? x0 + n + 1 : in->w;
+    if (to <= from)
+        to = from;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *near = in->px + (size_t) y * in->stride + from;
+        for (int side = 0; side < 2; side++) {
+            int other = side ? y + 1 : y - 1;
+            const uint8_t *far = other < 0 || other >= in->h ? s->line :
+                                 near + (side ? in->stride : -in->stride);
+            uint16_t *d = mix + from;
+            mix[x0 - 1] = 0;
+#ifdef BA_NEON
+            neon_mix_rows(d, near, far, align_up(to - from, 16));
+#else
+            for (int i = 0; i < to - from; i++)
+                d[i] = 3 * near[i] + far[i];
+#endif
+            if (x0 + n + 1 > to)
+                memset(mix + to, 0, 2 * (x0 + n + 1 - to));
+            uint8_t *out = big->px + (size_t) (2 * y + side) * big->stride + 2 * x0;
+#ifdef BA_NEON
+            neon_double(out, mix + x0, n);
+#else
+            for (int i = x0; i < x0 + n; i++) {
+                out[2 * (i - x0)] = (3 * mix[i] + mix[i - 1] + 8) >> 4;
+                out[2 * (i - x0) + 1] = (3 * mix[i] + mix[i + 1] + 8) >> 4;
+            }
+#endif
+        }
+    }
+}
+
+// Twice the size, smoothly. Again only near the edges.
+KERNEL("avx2", void, double_rows, (const struct cells *s, struct ba_bitmap *big), (s, big))
+{
+    const struct ba_bitmap *in = s->out;
+    int cols = s->map_cols;
+    memset(s->line, 0, align_up(in->w, 16) + 16);
+    for (int r = 0; r * CELL < in->h; r++) {
+        // A pixel next to a flat cell has at most one outer tap outside of what
+        // made the cell flat, so the cell can stay flat.
+        const uint8_t *act = s->map + (size_t) r * s->map_cols;
+        uint8_t *flat = big->flat + (size_t) r * big->flat_cols;
+        for (int c = 0; c < cols; c++)
+            flat[c] = act[c] - 1;
+        int y0 = r * CELL, y1 = y0 + CELL < in->h ? y0 + CELL : in->h;
+        uint8_t *d = big->px + (size_t) 2 * y0 * big->stride;
+        for (int c = 0, end; c < cols; c = end) {
+            end = cells_end(act, c, cols);
+            if (act[c] == EDGE)
+                double_run(s, big, c * CELL, (end - c) * CELL, y0, y1);
+            else
+                fill_cells(d + 2 * c * CELL, big->stride, 2 * (y1 - y0), 2 * (end - c) * CELL,
+                           act[c] == FULL ? 255 : 0);
+        }
+    }
+}
+
+INLINE void join_rows(uint8_t *restrict any, uint8_t *restrict all, const uint8_t *a,
+                      const uint8_t *b, const uint8_t *c, int n)
+{
+#ifdef BA_NEON
+    neon_join(any, all, a, b, c, n);
+#else
+    for (int i = 0; i < n; i++) {
+        any[i] = a[i] | b[i] | c[i];
+        all[i] = a[i] & b[i] & c[i];
+    }
+#endif
+}
+
+INLINE void groups16(uint8_t *cls, const uint8_t *any, const uint8_t *all)
+{
+#ifdef BA_NEON
+    neon_groups(cls, any, all);
+#else
+    for (int c = 0; c < 16; c++, any += 4, all += 4) {
+        uint32_t a, b, x, y;
+        memcpy(&a, any - 1, 4);
+        memcpy(&b, any + 1, 4);
+        memcpy(&x, all - 1, 4);
+        memcpy(&y, all + 1, 4);
+        cls[c] = (~(x & y) ? BLANK : 0) | ((a | b) ? FULL : 0);
+    }
+#endif
+}
+
+INLINE void quad_run(uint8_t *restrict d, const uint8_t *near, const uint8_t *far, int part, int n)
+{
+#ifdef BA_NEON
+    neon_quad(d, near, far, part, n);
+#else
+    for (int i = 0; i < n; i++) {
+        int m[3];
+        for (int k = 0; k < 3; k++)
+            m[k] = part * near[i + k - 1] + (8 - part) * far[i + k - 1];
+        d[4 * i] = (5 * m[1] + 3 * m[0] + 32) >> 6;
+        d[4 * i + 1] = (7 * m[1] + m[0] + 32) >> 6;
+        d[4 * i + 2] = (7 * m[1] + m[2] + 32) >> 6;
+        d[4 * i + 3] = (5 * m[1] + 3 * m[2] + 32) >> 6;
+    }
+#endif
+}
+
+INLINE void twice_run(uint8_t *restrict d, const uint8_t *near, const uint8_t *far, int n)
+{
+#ifdef BA_NEON
+    neon_twice(d, near, far, n);
+#else
+    for (int i = 0; i < n; i++) {
+        int a = 3 * near[i - 1] + far[i - 1], b = 3 * near[i] + far[i], c = 3 * near[i + 1] + far[i + 1];
+        d[2 * i] = (3 * b + a + 8) >> 4;
+        d[2 * i + 1] = (3 * b + c + 8) >> 4;
+    }
+#endif
+}
+
+// A row near edges: n pixels from x0 on, made four times as wide and high.
+INLINE void quad_line(uint8_t *restrict d, int stride, const uint8_t *up, const uint8_t *at,
+                      const uint8_t *down, uint8_t *any, uint8_t *all, uint8_t *cls,
+                      uint8_t *restrict map, int x0, int n, bool draw)
+{
+    join_rows(any + x0 - 1, all + x0 - 1, up + x0 - 1, at + x0 - 1, down + x0 - 1, n + 2);
+    int first = x0 / 4, groups = n / 4;
+    for (int c = 0; c < groups; c += 16)
+        groups16(cls + c, any + x0 + 4 * c, all + x0 + 4 * c);
+    for (int c = 0; c < groups; c++)
+        map[first + c] |= cls[c];
+    for (int c = 0, end; c < groups && draw; c = end) {
+        for (end = c + 1; end < groups && cls[end] == cls[c];)
+            end++;
+        int x = x0 + 4 * c, len = 4 * (end - c);
+        if (cls[c] != EDGE) {
+            fill_cells(d + 4 * x, stride, 4, 4 * len, cls[c] == FULL ? 255 : 0);
+            continue;
+        }
+        if (len % 8) {      // worked out in steps of 8
+            x -= 4 * (x + len + 4) > stride ? 4 : 0;
+            len += 4;
+        }
+        for (int k = 0; k < 4; k++)
+            quad_run(d + (size_t) k * stride + 4 * x, at + x, (k < 2 ? up : down) + x,
+                     k == 0 || k == 3 ? 5 : 7, len);
+    }
+}
+
+enum { FLAT_GAP = 2 };      // shorter runs of flat blocks are always written
+
+struct cell_run {
+    int x, n;
+};
+
+// Two or four times the size with a blank pixel of `in` around, straight lines between
+// the pixels. mem: 6 lines of `size` bytes, then 3 of `cells` for classes and the runs
+// of a row of cells. Or only the map of it.
+INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem,
+                      int size, int cells, bool draw)
+{
+    int w = in->w + 2, h = in->h + 2, cols = (w + CELL - 1) / CELL;
+    memset(mem, 0, 3 * (size_t) size);
+    uint8_t *up = mem + 16, *at = up + size, *down = at + size;
+    uint8_t *any = down + size, *all = any + size, *cls = all + size;
+    uint8_t *now = mem + 6 * (size_t) size + 1, *above = now + cells, *act = above + cells;
+    memset(now - 1, BLANK, 3 * (size_t) cells);
+    struct cell_run *run = (struct cell_run *) (mem + 6 * (size_t) size + align_up(3 * cells, 16));
+    for (int y0 = 0; y0 < h; y0 += CELL) {
+        uint8_t *swap = above;
+        above = now;
+        now = swap;
+        classify_row(now, in, y0 / CELL, cols);
+        for (int c = 0; c < cols; c++)
+            act[c] = now[c] | now[c - 1] | above[c] | above[c - 1];
+        int rows = h - y0 < CELL ? h - y0 : CELL, n = big->flat_cols;
+        uint8_t *d = big->px + (size_t) by * y0 * big->stride;
+        uint8_t *restrict map = big->flat + (size_t) (y0 * by / 16) * n;
+        int per = 16 / by, wide = CELL * by / 16;     // pixels per block, blocks per cell
+        int map_rows = (rows + per - 1) / per, runs = 0;
+        memset(map, 0, (size_t) map_rows * n);
+        for (int c = 0, end; c < cols; c = end) {
+            end = cells_end(act, c, cols);
+            if (act[c] == EDGE) {
+                run[runs++] = (struct cell_run) {CELL * c, CELL * (end - c)};
+                if (by == 4)        // worked out by the row
+                    continue;
+            }
+            int to = wide * end < n ? wide * end : n;
+            for (int k = 0; k < map_rows; k++)
+                memset(map + k * n + wide * c, act[c], to - wide * c);
+            if (!draw || act[c] == EDGE || (big->hollow && wide * (end - c) > FLAT_GAP))
+                continue;
+            fill_cells(d + by * CELL * c, big->stride, by * rows, by * CELL * (end - c),
+                       act[c] == FULL ? 255 : 0);
+        }
+        for (int y = y0; y < y0 + rows && (draw || by == 4); y++, d += by * (size_t) big->stride) {
+            swap = up;
+            up = at;
+            at = down;
+            down = swap;
+            if (y < in->h)
+                memcpy(down + 1, in->px + (size_t) y * in->stride, in->w);
+            else
+                memset(down, 0, size - 16);
+            for (int i = 0; i < runs; i++) {
+                int x = run[i].x, len = run[i].n;
+                if (by == 4) {
+                    quad_line(d, big->stride, up, at, down, any, all, cls, map + (y - y0) / per * n,
+                              x, ((x + len < w ? len : w - x) + 3) & ~3, draw);
+                    continue;
+                }
+                twice_run(d + 2 * x, at + x, up + x, len);
+                twice_run(d + big->stride + 2 * x, at + x, down + x, len);
+            }
+        }
+        for (int c = 0; c < map_rows * n; c++)
+            map[c]--;
+    }
+}
+
+KERNEL("avx2", void, quad_rows,
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
+       (in, big, mem, size, cells))
+{
+    grow_rows(4, in, big, mem, size, cells, true);
+}
+
+KERNEL("avx2", void, quad_map,
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
+       (in, big, mem, size, cells))
+{
+    grow_rows(4, in, big, mem, size, cells, false);
+}
+
+KERNEL("avx2", void, twice_rows,
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
+       (in, big, mem, size, cells))
+{
+    grow_rows(2, in, big, mem, size, cells, true);
+}
+
+KERNEL("avx2", void, twice_map,
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
+       (in, big, mem, size, cells))
+{
+    grow_rows(2, in, big, mem, size, cells, false);
+}
+
+static void *cell_room(struct ba_scratch *s, size_t need)
+{
+    if (need > s->n_cells) {
+        ba_aligned_free(s->cells);
+        s->cells = alloc_aligned(need);
+        s->n_cells = s->cells ? need : 0;
+    }
+    return s->cells;
+}
+
+static int cells_of(int size)
+{
+    return (size + CELL - 1) / CELL;
+}
+
+// Each cell becomes four.
+static void split_map(uint8_t *restrict to, int cols, int rows, const uint8_t *restrict from,
+                      int from_cols)
+{
+    for (int y = 0; y < rows; y++) {
+        const uint8_t *row = from + (size_t) (y / 2) * from_cols;
+        for (int x = 0; x < cols; x++)
+            to[(size_t) y * cols + x] = row[x / 2];
+    }
+}
+
+// The last enlarging: 2 or 4 times. Or only the map for it, and the rest is left to those
+// who read the pixels.
+static bool grow_up(struct ba_scratch *s, struct ba_bitmap *b, int by, bool small)
+{
+    if (b->w >= INT32_MAX >> 3 || b->h >= INT32_MAX >> 3)
+        return false;
+    struct ba_bitmap big = {
+        .x = by * (b->x - 1), .y = by * (b->y - 1), .w = by * (b->w + 2), .h = by * (b->h + 2),
+    };
+    if (small) {
+        big.flat_cols = (big.w + 15) / 16;
+        big.flat = ba_spare_get((size_t) big.flat_cols * ((big.h + 15) / 16), &big.flat_room);
+        big.by = by;
+        big.serial = next_serial();
+        if (!big.flat)
+            return false;
+    } else if (!alloc_bitmap(&big, big.x, big.y, big.w, big.h, true)) {
+        return false;
+    }
+    big.hollow = !small && s->hollow;
+    int size = align_up(b->w + 2, 64) + 64;
+    int cells = align_up(cells_of(b->w + 2), 8) + 9;
+    if (!cell_room(s, 6 * (size_t) size + align_up(3 * cells, 16) +
+                      cells * sizeof(struct cell_run))) {
+        ba_bitmap_free(&big);
+        return false;
+    }
+    if (small) {
+        (by == 4 ? quad_map : twice_map)(b, &big, s->cells, size, cells);
+        big.px = b->px;
+        big.room = b->room;
+        big.stride = b->stride;
+        *b = big;
+        return true;
+    }
+    (by == 4 ? quad_rows : twice_rows)(b, &big, s->cells, size, cells);
+    ba_bitmap_free(b);
+    *b = big;
+    return true;
+}
+
+static bool enlarge(struct ba_bitmap *b)
+{
+    struct ba_scratch s = {0};
+    int by = b->by;
+    struct ba_bitmap in = {
+        .px = b->px, .x = b->x / by + 1, .y = b->y / by + 1, .w = b->w / by - 2, .h = b->h / by - 2,
+        .stride = b->stride, .room = b->room,
+    };
+    if (!grow_up(&s, &in, by, false))
+        return false;
+    ba_spare_put(b->flat, b->flat_room);
+    *b = in;
+    ba_aligned_free(s.cells);
+    return true;
+}
+
+static bool blur_cells(struct ba_scratch *s, struct ba_bitmap *b, double var_x, double var_y,
+                       int level, bool *done)
+{
+    struct cells job = {.in = b};
+    struct ba_bitmap out, big;
+    *done = false;
+    if (!make_taps(&job.kx, var_x) || !make_taps(&job.ky, var_y))
+        return true;
+    int rx = job.kx.r, ry = job.ky.r;
+    if (b->w >= INT32_MAX >> (level + 1) || b->h >= INT32_MAX >> (level + 1) ||
+        !alloc_bitmap(&out, b->x - rx, b->y - ry, b->w + 2 * rx, b->h + 2 * ry, true))
+        return false;
+    int size = align_up(cells_of(out.w), 8) + 9;
+    size_t classes = align_up(3 * size, 16), line = align_up(out.w + 96, 16);
+    size_t work = classes + (1 + CELL + 2 * CELL_TAPS) * line, maps = 0;
+    size_t wide = align_up((out.w << level >> 1) + 96, 16);
+    for (int i = 0; i < level; i++)
+        maps += (size_t) cells_of(out.w << i) * cells_of(out.h << i);
+    work = work > 3 * wide ? work : 3 * wide;
+    if (!cell_room(s, work + maps)) {
+        ba_bitmap_free(&out);
+        return false;
+    }
+    job.out = &out;
+    job.line = s->cells + classes;
+    job.rows = job.line + line;
+    job.row_size = line;
+    job.map = level ? s->cells + work : NULL;
+    job.map_cols = cells_of(out.w);
+    blur_rows(&job, s->cells, size);
+    job.line = s->cells;
+    job.rows = s->cells + wide;
+    for (int i = 0; i < level; i++) {
+        if (!alloc_bitmap(&big, out.x * 2, out.y * 2, out.w * 2, out.h * 2, true)) {
+            ba_bitmap_free(&out);
+            return false;
+        }
+        double_rows(&job, &big);
+        ba_bitmap_free(&out);
+        out = big;
+        if (i + 1 < level) {
+            int cols = cells_of(out.w), rows = cells_of(out.h);
+            uint8_t *next = job.map + (size_t) job.map_cols * cells_of(out.h / 2);
+            split_map(next, cols, rows, job.map, job.map_cols);
+            job.map = next;
+            job.map_cols = cols;
+        }
+    }
+    ba_bitmap_free(b);
+    *b = out;
+    *done = true;
+    return true;
+}
+
 bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, const struct ba_soft *soft)
 {
     if (!b->px || !soft->on)
         return true;
     int lx = soft->level_x, ly = soft->level_y, passes = soft->passes;
     double var_x = soft->var_x, var_y = soft->var_y;
+    if (lx == ly && !passes) {
+        // the last step can do without a blur before it
+        bool plain = var_x < 1e-3 && var_y < 1e-3;
+        int last = soft->quad ? 2 : plain && lx == 1;
+        bool done = lx == last && plain;
+        if (!done && !blur_cells(s, b, var_x, var_y, lx - last, &done))
+            return false;
+        if (done)
+            return !last || grow_up(s, b, 1 << last, s->small);
+    }
     int pad_x = ceil(3 * sqrt(var_x)) + (lx ? 1 : passes);
     int pad_y = ceil(3 * sqrt(var_y)) + (ly ? 1 : passes);
     struct blur blur = {s, &s->planes[0], &s->planes[1]};
@@ -1205,5 +2106,7 @@ void ba_scratch_free(struct ba_scratch *s)
     ba_aligned_free(s->planes[1].px);
     free(s->blank);
     ba_aligned_free(s->ring);
+    ba_aligned_free(s->cells);
     free(s->pts);
+    free(s->bounds);
 }

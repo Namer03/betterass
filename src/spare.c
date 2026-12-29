@@ -12,6 +12,12 @@
 #define CLASSES (19 * STEPS)
 #define ROOMIER 3
 #define MOST ((size_t) 96 << 20)
+#define APP_FROM ((size_t) 128 << 10)   // smaller ones are never the app's
+#define LEAST ((size_t) 24 << 20)       // stays for the next heavy scene, on a TV with 1.7 GB
+#define LEAST_SMALL ((size_t) 12 << 20) // the same if the app keeps the large ones
+
+static void *(*app_get)(size_t size);
+static int (*app_give)(void *px, size_t size);
 
 static struct {
     pthread_mutex_t lock;
@@ -38,13 +44,26 @@ static int class_of(size_t size)
     return c;
 }
 
+void ba_spare_source(void *(*get)(size_t size), int (*give)(void *px, size_t size))
+{
+    __atomic_store_n(&app_give, give, __ATOMIC_RELEASE);
+    __atomic_store_n(&app_get, get, __ATOMIC_RELEASE);
+}
+
 static void *get_room(size_t size)
 {
+    void *(*get)(size_t) = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    void *px = get && size >= APP_FROM ? get(size) : NULL;
+    if (px)
+        return px;
     return size < PAGED ? ba_aligned_alloc(ALIGN, size) : ba_pages_alloc(size);
 }
 
 static void free_room(void *px, size_t size)
 {
+    int (*give)(void *, size_t) = __atomic_load_n(&app_give, __ATOMIC_ACQUIRE);
+    if (give && size >= APP_FROM && give(px, size))
+        return;
     if (size < PAGED)
         ba_aligned_free(px);
     else
@@ -89,11 +108,25 @@ void ba_spare_close(void)
     pthread_mutex_unlock(&spares.lock);
 }
 
+// What nobody took since the last time goes back, except for an amount that a scene
+// after a quiet stretch, or after a jump, would have to have made and cleared anew.
 void ba_spare_tidy(void)
 {
+    bool shared = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    size_t least = ba_memory_share(shared ? LEAST_SMALL : LEAST);
     pthread_mutex_lock(&spares.lock);
+    size_t kept = 0;
+    for (int c = 0; c < CLASSES; c++)
+        if (!shared || class_size(c) < APP_FROM)
+            kept += spares.n[c] * class_size(c);
     for (int c = 0; c < CLASSES; c++) {
-        release(c, spares.idle[c]);
+        int n = spares.idle[c];
+        if (!shared || class_size(c) < APP_FROM) {
+            size_t over = kept > least ? (kept - least) / class_size(c) : 0;
+            n = (size_t) n > over ? (int) over : n;
+            kept -= n * class_size(c);
+        }
+        release(c, n);
         spares.idle[c] = spares.n[c];
     }
     pthread_mutex_unlock(&spares.lock);

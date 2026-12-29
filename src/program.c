@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "num.h"
+#include "cpu.h"
 #include "program.h"
 
 #define MAX_ARGS 7
@@ -58,7 +59,7 @@ static const struct tag *const tags[128] = {
 static struct ba_op *emit(struct ba_program *prog, int code, int32_t anim)
 {
     struct ba_op *op = &prog->ops[prog->n_ops++];
-    *op = (struct ba_op) {.code = code, .anim = anim};
+    *op = (struct ba_op) {.code = code, .anim = anim, .over = INT32_MAX};
     return op;
 }
 
@@ -115,6 +116,17 @@ static const struct tag *match_tag(const char **p)
     return NULL;
 }
 
+// Are a, b and c missing from 16 characters?
+INLINE bool plain16(const char *s, char a, char b, char c)
+{
+    typedef uint8_t bytes16 __attribute__((vector_size(16)));
+    typedef uint64_t words __attribute__((vector_size(16)));
+    bytes16 v;
+    memcpy(&v, s, sizeof(v));
+    words odd = (words) ((v == a) | (v == b) | (v == c));
+    return !(odd[0] | odd[1]);
+}
+
 static const char *split_args(const char *q, const char *end, struct arg *args,
                               int *n, bool *has_tags)
 {
@@ -122,6 +134,8 @@ static const char *split_args(const char *q, const char *end, struct arg *args,
         if (q != end)
             q = ba_skip_ws(q);
         const char *r = q;
+        while (end - r >= 16 && plain16(r, ',', '\\', ')'))
+            r += 16;
         while (r != end && *r != ',' && *r != '\\' && *r != ')')
             r++;
         if (r != end && *r == ',') {
@@ -268,8 +282,7 @@ static void compile_tags(struct ba_program *prog, const char *p, const char *end
 
         const char *name_end = q;
         struct arg args[MAX_ARGS + 1];
-        for (int i = 0; i <= MAX_ARGS; i++)
-            args[i].start = args[i].end = "";
+        args[0] = (struct arg) {"", ""};       // the only one read when missing
         int n = 0;
         bool has_tags = false;
         if (q != end && *q == '(')
@@ -384,10 +397,44 @@ static int drawing_mode(const struct ba_program *prog, uint32_t from, int mode)
     return mode;
 }
 
-static void compile_text(struct ba_program *prog)
+static bool sets_all(const struct ba_op *op)
+{
+    switch (op->code) {
+    case OP_COLOR: case OP_ALPHA: case OP_BLUR: case OP_BORD:
+    case OP_FRX: case OP_FRY: case OP_FRZ: case OP_FSCX: case OP_FSCY:
+        return op->has_arg;
+    }
+    return false;
+}
+
+// Karaoke effects are chains of a dozen steps for the same property. Once a step is
+// done, the ones before it have no effect any more.
+static void find_replaced(struct ba_program *prog, uint32_t from)
+{
+    int32_t done[OP_Q + 1][4];
+    if (prog->n_ops - from < 2)
+        return;
+    for (int i = 0; i <= OP_Q; i++)
+        for (int k = 0; k < 4; k++)
+            done[i][k] = INT32_MAX;
+    for (uint32_t i = prog->n_ops; i-- > from;) {
+        struct ba_op *op = &prog->ops[i];
+        if (!sets_all(op))
+            continue;
+        int32_t *at = &done[op->code][op->sel & 3], end = INT32_MIN;
+        op->over = *at;
+        if (op->anim >= 0) {
+            const struct ba_anim *a = &prog->anims[op->anim];
+            end = !a->t2 ? INT32_MAX : a->t1 > a->t2 ? a->t1 : a->t2;
+        }
+        *at = end < *at ? end : *at;
+    }
+}
+
+static void compile_text(struct ba_program *prog, const char *last_open, const char *last_brace,
+                         const char *stop)
 {
     const char *p = prog->text;
-    const char *last_brace = strrchr(p, '}');
     int drawing = 0;
 
     while (*p) {
@@ -400,12 +447,11 @@ static void compile_text(struct ba_program *prog)
             p = close + 1;
         }
         span.n_ops = prog->n_ops - span.op;
+        find_replaced(prog, span.op);
 
         bool ended = false;
         if (*p && drawing) {
-            const char *q = p + 1;
-            while (*q && *q != '{')
-                q++;
+            const char *q = last_open && last_open > p ? strchr(p + 1, '{') : stop;
             span.drawing = slice(prog, p, q);
             p = q;
         } else {
@@ -434,14 +480,57 @@ static void lay(struct ba_program *prog, size_t tags, size_t anims, size_t spans
     prog->cps = (uint32_t *) (prog->spans + spans);
 }
 
-struct ba_program *ba_compile(const char *text)
+struct census {
+    size_t tags, anims, spans;      // at most
+    const char *last_open, *last_brace;
+};
+
+typedef uint8_t bytes16 __attribute__((vector_size(16)));
+typedef uint64_t words2 __attribute__((vector_size(16)));
+
+static unsigned sum16(bytes16 ones)
 {
-    size_t tags = 0, anims = 0, spans = 1, len = 0;
-    for (; text[len]; len++) {
-        tags += text[len] == '\\';
-        anims += text[len] == '\\' && *ba_skip_ws(text + len + 1) == 't';
-        spans += text[len] == '{' || text[len] == '}';
+    words2 w = (words2) ones;
+    uint64_t two = w[0] + w[1];     // at most 2 in each byte
+    return two * UINT64_C(0x0101010101010101) >> 56;
+}
+
+static void count_more(struct census *n, const char *text, size_t len)
+{
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        bytes16 v, next;
+        memcpy(&v, text + i, 16);
+        memcpy(&next, text + i + 1, 16);        // the text ends in a 0
+        bytes16 tag = v == '\\', brace = (v | 6) == '\x7f';
+        words2 any = (words2) (tag | brace);
+        if (!(any[0] | any[1]))
+            continue;
+        n->tags += sum16(tag & 1);
+        n->anims += sum16(tag & ((next == 't') | (next == ' ') | (next == '\t')) & 1);
+        words2 braces = (words2) brace;
+        for (int k = 0; (braces[0] | braces[1]) && k < 16; k++) {
+            char c = text[i + k];
+            n->spans += c == '{' || c == '}';
+            n->last_open = c == '{' ? text + i + k : n->last_open;
+            n->last_brace = c == '}' ? text + i + k : n->last_brace;
+        }
     }
+    for (; i < len; i++) {
+        char c = text[i];
+        n->tags += c == '\\';
+        n->anims += c == '\\' && *ba_skip_ws(text + i + 1) == 't';
+        n->spans += c == '{' || c == '}';
+        n->last_open = c == '{' ? text + i : n->last_open;
+        n->last_brace = c == '}' ? text + i : n->last_brace;
+    }
+}
+
+struct ba_program *ba_compile(const char *text, size_t len)
+{
+    struct census n = {.spans = 1};
+    count_more(&n, text, len);
+    size_t tags = n.tags, anims = n.anims, spans = n.spans;
     struct ba_program *prog = malloc(sizeof(*prog) + tags * sizeof(*prog->ops) +
                                      anims * sizeof(*prog->anims) +
                                      spans * sizeof(*prog->spans) + len * sizeof(*prog->cps));
@@ -449,7 +538,7 @@ struct ba_program *ba_compile(const char *text)
         return NULL;
     *prog = (struct ba_program) {.text = text, .hard_overrides = has_hard_overrides(text)};
     lay(prog, tags, anims, spans);
-    compile_text(prog);
+    compile_text(prog, n.last_open, n.last_brace, text + len);
     struct ba_program *fit = realloc(prog, (char *) (prog->cps + prog->n_cps) - (char *) prog);
     if (!fit)
         return prog;

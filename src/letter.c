@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "num.h"
 #include "render.h"
 
 #define FINER 1.0
@@ -15,7 +16,7 @@
 
 static double sigma(int step, int be)
 {
-    double s = expm1(step / 256.0) * 32;
+    double s = ba_sigma(step);
     return sqrt(s * s + be * 0.5);
 }
 
@@ -76,10 +77,10 @@ static struct ba_letter *find_letter(struct ba_desk *desk, const struct ba_item 
         for (int i = 0; i < 2; i++) {
             if (!l->stroke->ready || l->stroke->o[i].n_pts)
                 l->lod[i] = ba_find_lod(desk, l->stroke->id, i, &l->stroke->o[i],
-                                        detail / fmin(l->stroke->sx, l->stroke->sy));
+                                        detail / fmin(l->stroke->sx, l->stroke->sy), l->stroke->brief);
         }
     } else {
-        l->lod[0] = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, detail);
+        l->lod[0] = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, detail, false);
     }
     ba_map_publish(&r->letters, l);
     struct ba_letter **job = ba_push(&desk->letter_jobs);

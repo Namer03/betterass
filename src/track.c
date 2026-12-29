@@ -251,6 +251,15 @@ void ass_free_style(ASS_Track *track, int sid)
     free(track->styles[sid].FontName);
 }
 
+void ass_nv_track_events_changed(ASS_Track *track)
+{
+    struct parser_priv *pp = track->parser_priv;
+    pthread_mutex_lock(&pp->index_lock);
+    pp->index.generation = 0;
+    pp->motion.generation = 0;
+    pthread_mutex_unlock(&pp->index_lock);
+}
+
 static void drop_event(ASS_Track *track, int eid)
 {
     ASS_Event *event = &track->events[eid];
@@ -329,6 +338,7 @@ void ass_free_track(ASS_Track *track)
         return;
     ba_sheets_stop(track);
     ba_index_free(&track->parser_priv->index);
+    ba_motion_free(&track->parser_priv->motion);
     pthread_mutex_destroy(&track->parser_priv->index_lock);
     for (int i = 0; i < track->n_styles; i++)
         ass_free_style(track, i);

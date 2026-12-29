@@ -191,8 +191,46 @@ static int32_t to_d6(double v)
     return r > INT32_MAX || r < INT32_MIN || isnan(r) ? INT32_MIN : r;
 }
 
+// A short number in 1/64, rounded as to_d6() does it. A half never comes up with
+// so few digits after the point, so multiplying is exact enough.
+static inline bool quick_d6(const char **s, int32_t *out)
+{
+    static const double places[] = {64, 6.4, 0.64, 0.064, 0.0064, 0.00064, 0.000064};
+    const char *p = *s;
+    while (*p == ' ')
+        p++;
+    bool neg = *p == '-';
+    p += neg;
+    const char *first = p;
+    uint32_t n = 0, d;
+    while ((d = (uint32_t) (uint8_t) *p - '0') < 10) {
+        n = n * 10 + d;
+        p++;
+    }
+    unsigned digits = p - first, after = 0;
+    if (*p == '.') {
+        const char *dot = ++p;
+        while ((d = (uint32_t) (uint8_t) *p - '0') < 10) {
+            n = n * 10 + d;
+            p++;
+        }
+        after = p - dot;
+    }
+    if (digits - 1 > 6 || digits + after > 9 || after > 6 || (*p | 32) == 'e')
+        return false;
+    int32_t v = after ? (int32_t) (n * places[after] + 0.5) : (int32_t) (n * 64);
+    *out = neg ? -v : v;
+    *s = p;
+    return true;
+}
+
 static bool read_point(const char **p, struct ba_vec *out)
 {
+    const char *q = *p;
+    if (quick_d6(&q, &out->x) && quick_d6(&q, &out->y)) {
+        *p = q;
+        return true;
+    }
     const char *next;
     double x = ba_strtod(*p, &next);
     if (next == *p)
@@ -366,6 +404,11 @@ bool ba_line_add(struct ba_lines *l, double x0, double y0, double x1, double y1)
     return true;
 }
 
+static inline double dist(double x, double y)
+{
+    return sqrt(x * x + y * y);
+}
+
 typedef bool (*emit_fn)(void *ctx, struct ba_dvec p);
 
 static int steps_for(double deviation, double tol)
@@ -374,7 +417,8 @@ static int steps_for(double deviation, double tol)
     return n < 1 || isnan(n) ? 1 : n > 256 ? 256 : n;
 }
 
-static bool walk_segment(const struct ba_dvec *p, int kind, double tol,
+// The deviation is measured after scaling by k.
+static bool walk_segment(const struct ba_dvec *p, int kind, struct ba_dvec k, double tol,
                          emit_fn emit, void *ctx)
 {
     if (kind == SEG_LINE)
@@ -382,7 +426,7 @@ static bool walk_segment(const struct ba_dvec *p, int kind, double tol,
 
     struct ba_dvec a = {p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y};
     if (kind == SEG_QUAD) {
-        int n = steps_for(hypot(a.x, a.y) / 4, tol);
+        int n = steps_for(dist(a.x * k.x, a.y * k.y) / 4, tol);
         for (int i = 1; i < n; i++) {
             double t = (double) i / n, s = 1 - t;
             struct ba_dvec q = {
@@ -396,7 +440,7 @@ static bool walk_segment(const struct ba_dvec *p, int kind, double tol,
     }
 
     struct ba_dvec b = {p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y};
-    int n = steps_for(fmax(hypot(a.x, a.y), hypot(b.x, b.y)) * 0.75, tol);
+    int n = steps_for(fmax(dist(a.x * k.x, a.y * k.y), dist(b.x * k.x, b.y * k.y)) * 0.75, tol);
     for (int i = 1; i < n; i++) {
         double t = (double) i / n, s = 1 - t;
         double w0 = s * s * s, w1 = 3 * s * s * t, w2 = 3 * s * t * t, w3 = t * t * t;
@@ -453,7 +497,7 @@ bool ba_flatten(struct ba_lines *l, const struct ba_outline *o,
             else if (!project(o->pts[at + k], m, &p[k]))
                 return false;
         }
-        if (!walk_segment(p, kind, tol, emit_line, &sink))
+        if (!walk_segment(p, kind, (struct ba_dvec) {1, 1}, tol, emit_line, &sink))
             return false;
         at += kind;
         if (end)
@@ -474,13 +518,22 @@ static bool emit_poly(void *ctx, struct ba_dvec p)
     struct poly *poly = ctx;
     if (poly->n) {
         struct ba_dvec q = poly->v[poly->n - 1];
-        if (hypot(p.x - q.x, p.y - q.y) < poly->min_len)
+        if (dist(p.x - q.x, p.y - q.y) < poly->min_len)
             return true;
     }
     if (!grow(&poly->v, &poly->cap, poly->n + 1, sizeof(*poly->v)))
         return false;
     poly->v[poly->n++] = p;
     return true;
+}
+
+// Rounds halves to even, below 1 << 31 only.
+static inline int32_t round_small(double v)
+{
+    int64_t bits;
+    v += 6755399441055744.0;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
 }
 
 struct stroker {
@@ -492,10 +545,10 @@ struct stroker {
 
 static bool offset_point(struct stroker *s, struct ba_dvec p, double nx, double ny)
 {
-    double x = rint((p.x + nx) * s->bx), y = rint((p.y + ny) * s->by);
-    if (!(fabs(x) <= BA_COORD_MAX && fabs(y) <= BA_COORD_MAX))
+    double x = (p.x + nx) * s->bx, y = (p.y + ny) * s->by;
+    if (!(fabs(x) < BA_COORD_MAX && fabs(y) < BA_COORD_MAX))
         return false;
-    return ba_outline_point(s->out, (struct ba_vec) {x, y});
+    return ba_outline_point(s->out, (struct ba_vec) {round_small(x), round_small(y)});
 }
 
 static bool close_poly(struct stroker *s)
@@ -512,11 +565,11 @@ static bool close_poly(struct stroker *s)
 static bool arc(struct stroker *s, struct ba_dvec p, struct ba_dvec n, double angle)
 {
     int steps = ceil(fabs(angle) / s->arc_step);
+    double c = steps ? cos(angle / steps) : 1, d = steps ? sin(angle / steps) : 0;
     for (int i = 0; i <= steps; i++) {
-        double a = steps ? angle * i / steps : 0;
-        double c = cos(a), d = sin(a);
-        if (!offset_point(s, p, n.x * c - n.y * d, n.x * d + n.y * c))
+        if (!offset_point(s, p, n.x, n.y))
             return false;
+        n = (struct ba_dvec) {n.x * c - n.y * d, n.x * d + n.y * c};
     }
     return true;
 }
@@ -544,7 +597,7 @@ static bool stroke_side(struct stroker *s, const struct poly *poly, bool left)
     for (int i = 0; i < n; i++) {
         struct ba_dvec a = poly->v[(i + n - 1) % n], b = poly->v[i];
         struct ba_dvec c = poly->v[(i + 1) % n];
-        double l0 = hypot(b.x - a.x, b.y - a.y), l1 = hypot(c.x - b.x, c.y - b.y);
+        double l0 = dist(b.x - a.x, b.y - a.y), l1 = dist(c.x - b.x, c.y - b.y);
         struct ba_dvec n0 = {sign * (b.y - a.y) / l0, sign * (a.x - b.x) / l0};
         struct ba_dvec n1 = {sign * (c.y - b.y) / l1, sign * (b.x - c.x) / l1};
         if (!join(s, b, n0, n1, fmin(l0, l1) / 2, left))
@@ -558,7 +611,7 @@ static bool stroke_contour(struct ba_outline out[2], struct poly *poly,
 {
     while (poly->n > 1) {
         struct ba_dvec a = poly->v[0], b = poly->v[poly->n - 1];
-        if (hypot(a.x - b.x, a.y - b.y) >= poly->min_len)
+        if (dist(a.x - b.x, a.y - b.y) >= poly->min_len)
             break;
         poly->n--;
     }
@@ -639,7 +692,7 @@ bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
                 p[k] = (struct ba_dvec) {src->pts[at + k].x * sx / bx,
                                          src->pts[at + k].y * sy / by};
         }
-        ok = ok && walk_segment(p, kind, rel, emit_poly, &poly);
+        ok = ok && walk_segment(p, kind, (struct ba_dvec) {bx, by}, tol, emit_poly, &poly);
         p[0] = p[kind];
         at += kind;
         if (end) {

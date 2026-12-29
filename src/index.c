@@ -1,7 +1,11 @@
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "index.h"
+#include "map.h"
+#include "num.h"
 
 struct keyed {
     uint64_t key;
@@ -11,11 +15,6 @@ struct keyed {
 static long long event_end(const ASS_Event *e)
 {
     return e->Start + e->Duration;
-}
-
-static uint64_t stack_key(const ASS_Event *e)
-{
-    return (uint64_t) ((uint32_t) e->Layer ^ 1u << 31) << 32 | ((uint32_t) e->ReadOrder ^ 1u << 31);
 }
 
 static struct keyed *sort_keyed(struct keyed *v, struct keyed *spare, int n)
@@ -62,8 +61,6 @@ static void refresh_ends(struct ba_index *x, const ASS_Event *events, int from, 
 void ba_index_free(struct ba_index *x)
 {
     free(x->order);
-    free(x->stacked);
-    free(x->rank);
     free(x->max_end);
     *x = (struct ba_index) {0};
 }
@@ -77,10 +74,8 @@ static bool rebuild(struct ba_index *x, const ASS_Track *t)
         x->leaves *= 2;
     struct keyed *room = malloc(2 * (size_t) n * sizeof(*room));
     x->order = malloc(x->leaves * sizeof(*x->order));
-    x->stacked = malloc(x->leaves * sizeof(*x->stacked));
-    x->rank = malloc(x->leaves * sizeof(*x->rank));
     x->max_end = malloc(2 * (size_t) x->leaves * sizeof(*x->max_end));
-    if (!room || !x->order || !x->stacked || !x->rank || !x->max_end) {
+    if (!room || !x->order || !x->max_end) {
         free(room);
         ba_index_free(x);
         return false;
@@ -90,13 +85,6 @@ static bool rebuild(struct ba_index *x, const ASS_Track *t)
     const struct keyed *sorted = sort_keyed(room, room + n, n);
     for (int i = 0; i < n; i++)
         x->order[i] = sorted[i].i;
-    for (int i = 0; i < n; i++)
-        room[i] = (struct keyed) {stack_key(&t->events[i]), i};
-    sorted = sort_keyed(room, room + n, n);
-    for (int i = 0; i < n; i++) {
-        x->stacked[i] = sorted[i].i;
-        x->rank[sorted[i].i] = i;
-    }
     free(room);
     for (int i = 0; i < 2 * x->leaves; i++)
         x->max_end[i] = LLONG_MIN;
@@ -107,10 +95,10 @@ static bool rebuild(struct ba_index *x, const ASS_Track *t)
     return true;
 }
 
-static bool still_true(const struct ba_index *x, const ASS_Event *events)
+static bool still_true(const struct ba_index *x, const ASS_Event *events, int from, int to)
 {
     long long last = LLONG_MIN;
-    for (int i = 0; i < x->n; i++) {
+    for (int i = from; i < to; i++) {
         const ASS_Event *e = &events[x->order[i]];
         if (e->Start < last || event_end(e) != x->max_end[x->leaves + i])
             return false;
@@ -126,27 +114,136 @@ static void insert(struct ba_index *x, const ASS_Event *events, int i)
         x->order[at] = x->order[at - 1];
     x->order[at] = i;
     refresh_ends(x, events, at, x->n);
-
-    uint64_t key = stack_key(&events[i]);
-    for (at = i; at > 0 && stack_key(&events[x->stacked[at - 1]]) > key; at--) {
-        x->stacked[at] = x->stacked[at - 1];
-        x->rank[x->stacked[at]] = at;
-    }
-    x->stacked[at] = i;
-    x->rank[i] = at;
 }
+
+#define LOOK_AT 256
 
 static bool update(struct ba_index *x, const ASS_Track *t)
 {
     if (!x->order || x->generation != t->parser_priv->generation || x->n > t->n_events ||
-        t->n_events > x->leaves || t->n_events - x->n > 64)
+        t->n_events > x->leaves)
         return rebuild(x, t);
-    if ((!x->checked || x->n < t->n_events) && !still_true(x, t->events))
+    // many that do not go to the end
+    if (t->n_events - x->n > 64 && (!x->n || t->events[x->n].Start + 10000 <
+                                             t->events[x->order[x->n - 1]].Start))
+        return rebuild(x, t);
+    // players also swap the lines of small tracks without a word
+    // Players that read a file bit by bit add lines all the time: tens of thousands are
+    // not looked at for each, only some in turn.
+    int from = 0, to = x->n;
+    if (x->checked && x->n > LOOK_AT) {
+        from = x->looked < x->n ? x->looked : 0;
+        to = x->n == t->n_events ? from : x->n - from < LOOK_AT ? x->n : from + LOOK_AT;
+        x->looked = to;
+    }
+    if (!still_true(x, t->events, from, to))
         return rebuild(x, t);
     x->checked = true;
     while (x->n < t->n_events)
         insert(x, t->events, x->n);
     return true;
+}
+
+#define CHAIN_MS 100    // a line of one picture, or of two or three
+#define CHAINS 4096
+#define CHAIN_TEXT 4096 // longer ones are drawings that are cut anew for each picture
+#define CHAIN_GAP 20    // times are written in 10 ms steps
+
+struct ba_track_end {
+    uint64_t hash;
+    int event;
+    bool twice;         // two at the same time: which of them goes on is not known
+    double x, y;
+};
+
+void ba_motion_free(struct ba_motion *m)
+{
+    free(m->ends);
+    free(m->speed);
+    *m = (struct ba_motion) {0};
+}
+
+// Hashes the line without the numbers of its \pos and \org. False if it has no \pos.
+static bool chain_key(const ASS_Event *e, uint64_t *hash, double *x, double *y)
+{
+    const char *from = e->Text, *at = from;
+    bool found = false;
+    int head[] = {e->Layer, e->Style, e->MarginL, e->MarginR, e->MarginV};
+    uint64_t h = ba_hash(head, sizeof(head));
+    while ((at = strchr(at, '\\'))) {
+        at++;
+        bool pos = !strncmp(at, "pos(", 4);
+        if (!pos && strncmp(at, "org(", 4))
+            continue;
+        at += 4;
+        uint64_t part[2] = {h, ba_hash(from, at - from)};
+        h = ba_hash(part, sizeof(part));
+        const char *end = strchr(at, ')');
+        if (!end)
+            return false;
+        if (pos) {
+            const char *p = at;
+            *x = ba_strtod(p, &p);
+            while (*p == ' ')
+                p++;
+            if (found || *p++ != ',')
+                return false;
+            *y = ba_strtod(p, &p);
+            found = true;
+        }
+        from = at = end;
+    }
+    uint64_t part[2] = {h, ba_hash(from, strlen(from))};
+    *hash = ba_hash(part, sizeof(part));
+    return found;
+}
+
+static void follow(struct ba_motion *m, const ASS_Track *t, int i)
+{
+    const ASS_Event *e = &t->events[i];
+    m->speed[i][0] = m->speed[i][1] = 0;
+    struct ba_track_end now = {.event = i};
+    if (e->Duration <= 0 || e->Duration > CHAIN_MS || !e->Text ||
+        strnlen(e->Text, CHAIN_TEXT) == CHAIN_TEXT || !chain_key(e, &now.hash, &now.x, &now.y))
+        return;
+    struct ba_track_end *end = &m->ends[now.hash % CHAINS];
+    if (end->hash == now.hash) {
+        const ASS_Event *last = &t->events[end->event];
+        long long gap = e->Start - last->Start - last->Duration;
+        now.twice = e->Start == last->Start;
+        if (gap >= -CHAIN_GAP && gap <= CHAIN_GAP && e->Start > last->Start && !end->twice) {
+            // one picture of 40 or 42 ms is written as 40 or 50
+            double ms = e->Start - last->Start < 60 ? 40 : e->Start - last->Start;
+            m->speed[i][0] = fabs(now.x - end->x) / ms;
+            m->speed[i][1] = fabs(now.y - end->y) / ms;
+            if (!m->speed[end->event][0] && !m->speed[end->event][1])
+                memcpy(m->speed[end->event], m->speed[i], sizeof(*m->speed));
+        }
+    }
+    *end = now;
+}
+
+static void follow_all(struct ba_motion *m, const ASS_Track *t)
+{
+    if (m->generation != t->parser_priv->generation || m->n > t->n_events) {
+        m->n = 0;
+        m->generation = t->parser_priv->generation;
+        if (m->ends)
+            memset(m->ends, 0, CHAINS * sizeof(*m->ends));
+    }
+    if (m->n == t->n_events)
+        return;
+    if (!m->ends && !(m->ends = calloc(CHAINS, sizeof(*m->ends))))
+        return;
+    if (m->cap < t->n_events) {
+        void *room = realloc(m->speed, t->max_events * sizeof(*m->speed));
+        if (!room)
+            return;
+        m->speed = room;
+        m->cap = t->max_events;
+    }
+    while (m->n < t->n_events)
+        follow(m, t, m->n++);
 }
 
 const struct ba_index *ba_index_of(ASS_Track *t)
@@ -156,6 +253,7 @@ const struct ba_index *ba_index_of(ASS_Track *t)
         return NULL;
     pthread_mutex_lock(&pp->index_lock);
     bool ok = update(&pp->index, t);
+    follow_all(&pp->motion, t);
     pthread_mutex_unlock(&pp->index_lock);
     return ok ? &pp->index : NULL;
 }

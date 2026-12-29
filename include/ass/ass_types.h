@@ -152,6 +152,9 @@ typedef struct ass_event {
     char *Text;
 
     ASS_RenderPriv *render_priv;
+
+    /* For the player: > 0 it knows this line is a sign, -1 dialogue. Not read here. */
+    int nv_sign;
 } ASS_Event;
 
 /**

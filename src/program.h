@@ -44,6 +44,7 @@ struct ba_op {
         struct { struct ba_str text; int32_t scale; } vclip;
     };
     int32_t t1, t2;
+    int32_t over;       // from this time of the line on, a later one has replaced it
 };
 
 struct ba_anim {
@@ -68,4 +69,4 @@ struct ba_program {
     bool time_varying;
 };
 
-struct ba_program *ba_compile(const char *text);
+struct ba_program *ba_compile(const char *text, size_t len);

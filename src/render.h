@@ -47,6 +47,8 @@ struct ba_shape {
 };
 
 struct ba_stroke {
+    int tol;
+    bool brief;         // of an outline that changes with each frame
     struct ba_outline o[2];
     const struct ba_shape *src;
     double sx, sy, bx, by;
@@ -97,6 +99,8 @@ struct ba_lod {
     size_t *held;
     int uses;
     bool ready;
+    bool quick;         // see ba_path_simplify()
+    bool plain;         // of lines and used once: not worth thinning
 };
 
 struct ba_letter_key {
@@ -139,8 +143,18 @@ struct ba_mask {
     struct ba_sketch *sketch;
     uint32_t id;
     bool ready, shadow_is_border, shadow_is_fill;
+    bool small;         // may be left to the caller to enlarge
     struct ba_area area;
     int shadow_dx, shadow_dy;
+};
+
+struct ba_image {
+    ASS_Image img;      // first: the API gets a pointer to it
+    uint64_t id, key;
+    const uint8_t *flat;
+    int flat_cols, x, y;
+    const struct ba_bitmap *of;
+    int by, w, h;       // of a small one
 };
 
 struct ba_rim {
@@ -165,7 +179,7 @@ struct ba_draw {
     struct ba_mask *mask;
     struct ba_rim *rim;
     int rim_x, rim_y;
-    bool fresh_rim, cast;
+    bool fresh_rim, cast, moves;
 };
 
 struct ba_clip_mask {
@@ -295,7 +309,7 @@ struct ass_renderer {
     double fit_w, fit_h, par;
 
     ASS_Track *track;
-    long long now;
+    long long now, step;     // step: since the frame before, 0 if that was no step on
     uint32_t frame;
     uint32_t next_id;
 
@@ -313,7 +327,6 @@ struct ass_renderer {
     struct ba_desk *desks;
     int n_desks;
     BA_VEC(struct ba_pending) pending;
-    BA_VEC(uint64_t) due;
 
     BA_VEC(struct ba_draw) draws;
     BA_VEC(struct ba_sprite) sprites;
@@ -325,7 +338,7 @@ struct ass_renderer {
     BA_VEC(struct ba_clipped *) cut_jobs;
     BA_VEC(int) active;
 
-    BA_VEC(ASS_Image) images[2];
+    BA_VEC(struct ba_image) images[2];
     BA_VEC(struct ba_mark) marks[2];
     bool want_scene, fast;
     ASS_Scene *scene;
@@ -344,9 +357,10 @@ struct ass_renderer {
     uint64_t ahead_for;
     int ahead_at, ahead_done, ahead_share;
     double ahead_until, idle_until, frame_ms, usual_ms;
-    bool stateless, history_dependent;
+    bool stateless, history_dependent, idle_half, hollow, small;
     unsigned round;
     BA_VEC(struct render_priv) slots;
+    BA_VEC(ASS_Placement) given;
 };
 
 struct ba_eval {
@@ -363,6 +377,7 @@ struct ba_eval {
     int evt, wrap, alignment, justify, encoding;
     bool explicit, font_scaled, aligned, faded, has_origin, collides;
     double pos_x, pos_y, org_x, org_y;
+    double speed_x, speed_y;    // of \move, script units per ms
     int clip[4];
     bool clip_inverse, vclip_inverse;
     const char *vclip;
@@ -449,7 +464,7 @@ struct ba_pose ba_pose_of(const struct ba_eval *s);
 
 struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len);
 struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,
-                           const struct ba_outline *src, double scale);
+                           const struct ba_outline *src, double scale, bool plain);
 void ba_run_shape_jobs(ASS_Renderer *r);
 void ba_run_jobs(ASS_Renderer *r);
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,

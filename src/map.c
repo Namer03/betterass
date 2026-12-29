@@ -11,10 +11,22 @@ static uint64_t mix(uint64_t h, uint64_t v)
     return h ^ h >> 32;
 }
 
-static uint64_t hash_bytes(const void *data, size_t len)
+uint64_t ba_hash(const void *data, size_t len)
 {
     const uint8_t *p = data;
     uint64_t h = len;
+    if (len >= 64) {
+        typedef uint32_t words __attribute__((vector_size(16)));
+        words sum = {1, 2, 3, 4}, v;
+        for (; len >= 16; p += 16, len -= 16) {
+            memcpy(&v, p, 16);
+            sum = (sum ^ v) * 0x9e3779b1u;
+            sum ^= sum >> 15;
+        }
+        uint64_t half[2];
+        memcpy(half, &sum, 16);
+        h = mix(mix(h, half[0]), half[1]);
+    }
     for (; len >= 8; p += 8, len -= 8) {
         uint64_t v;
         memcpy(&v, p, 8);
@@ -80,7 +92,7 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
                  bool *fresh)
 {
     *fresh = false;
-    uint64_t hash = hash_bytes(key, len);
+    uint64_t hash = ba_hash(key, len);
     void *value = find(map, hash, key, len, now);
     if (value)
         return value;
@@ -157,8 +169,13 @@ size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_
                          uint32_t share)
 {
     size_t freed = 0;
-    for (uint32_t i = 0; i < map->cap / share; i++) {
-        struct ba_node **link = &map->slots[map->cursor++ & (map->cap - 1)];
+    if (!map->n)
+        return 0;
+    uint32_t count = map->cap / share, mask = map->cap - 1, cursor = map->cursor;
+    map->cursor += count;
+    struct ba_node **slots = map->slots;
+    for (uint32_t i = 0; i < count; i++) {
+        struct ba_node **link = &slots[cursor++ & mask];
         while (*link) {
             struct ba_node *n = *link;
             uint32_t idle = now - n->used, earned = brief + 4 * (n->used - n->born);

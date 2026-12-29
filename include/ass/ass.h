@@ -609,7 +609,100 @@ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
 
 void ass_set_stateless(ASS_Renderer *priv, int stateless);
 int ass_frame_history_dependent(ASS_Renderer *priv);
+
+/**
+ * \brief Stateless mode: where the last frame put the lines that must not
+ * overlap. Handing them to the renderer of the next frame, whichever that is,
+ * gives the frame that rendering in order gives.
+ */
+#define ASS_PLACEMENTS_API 1
+typedef struct {
+    int event;                  // index in the track
+    int top, height, left, width;
+} ASS_Placement;
+
+// Returns the number of lines; list may be NULL.
+int ass_get_placements(ASS_Renderer *priv, ASS_Placement *list, int size);
+// For the next frame only; the list is copied. Returns -1 without memory.
+int ass_set_placements(ASS_Renderer *priv, const ASS_Placement *list, int num);
+
+/**
+ * \brief For players that draw one frame with two renderers, sharp parts in one and
+ * blurred parts at a lower resolution in the other. This engine picks the resolution
+ * of a blur itself, so pass 1 draws everything and pass 2 nothing.
+ */
+#define ASS_NV_SPLIT 1
+void ass_nv_set_split(ASS_Renderer *priv, int pass, int slot);
+
+/**
+ * \brief Stacking order of an image: layer, ReadOrder, part. A stable sort by it puts
+ * images of several renders of the same lines in the order of a single render.
+ */
+unsigned long long ass_nv_image_key(const ASS_Image *img);
+
+/**
+ * \brief To be called after putting other events into a track by hand.
+ */
+#define ASS_NV_API_EVENTS_CHANGED 1
+void ass_nv_track_events_changed(ASS_Track *track);
+
+/**
+ * \brief An id of the image's pixels. Two images with the same id and size hold
+ * the same bytes, also across frames and renderers, so that a copy of them can be
+ * used again. 0: no bitmap. The image has to come from ass_render_frame().
+ */
+#define ASS_NV_API_IMAGE_ID 1
+unsigned long long ass_nv_image_id(const ASS_Image *img);
+
+/**
+ * \brief Which 16x16 blocks of the image are flat, or NULL if not known. With
+ * bx = (x + X) >> 4 and by = (y + Y) >> 4 (*x = X, *y = Y), map[by * *cols + bx]
+ * is 0 if pixel (x, y) and all others of its block are 0, 1 if they are 255, 2 if
+ * they may differ. Valid as long as the image.
+ */
+#define ASS_NV_API_IMAGE_FLAT 1
+const unsigned char *ass_nv_image_flat(const ASS_Image *img, int *cols, int *x, int *y);
+
+/**
+ * \brief Leave blocks that ass_nv_image_flat() calls 0 or 1 unwritten, which saves most
+ * of the memory traffic of large signs. For callers that take those from the map. A run
+ * of one or two such blocks in a row is still written, so that it can be copied along
+ * with its neighbors. Has an effect with one thread only. Off by default.
+ */
+#define ASS_NV_API_FLAT_UNWRITTEN 1
+void ass_nv_set_flat_unwritten(ASS_Renderer *priv, int enable);
+
+/**
+ * \brief Take the large blocks (128 KB and more) of all renderers from the app, which has
+ * memory of the same kind and keeps what is unused of both. Set it before the first
+ * renderer exists. get: starts at a multiple of 64 KB, any content; NULL if there is
+ * none, then the library maps its own. give: 0 if the block did not come from get. Both
+ * are called from any thread and stay valid until the process ends.
+ */
+#define ASS_NV_API_MEMORY 1
+void ass_nv_set_memory(void *(*get)(size_t size), int (*give)(void *ptr, size_t size));
+
+/**
+ * \brief Blurred signs are drawn at half or a quarter of their size and then enlarged with
+ * straight lines between the pixels, as graphics chips do it. With
+ * ass_nv_set_flat_unwritten(ASS_NV_SMALL) that last step is left to the app, and this tells
+ * by how much: 2 or 4. 0 if it is an ordinary image; else its bitmap must not be read.
+ * *w, *h: the size, enlarged, of what the map of ass_nv_image_flat() is for. The image can
+ * end inside of a block only at an edge of the frame.
+ */
+#define ASS_NV_API_SMALL 1
+#define ASS_NV_SMALL 2
+int ass_nv_image_small(const ASS_Image *img, int *w, int *h);
+
+/**
+ * \brief Copy w * h small pixels from (x, y) on, and one more on each side, which is what
+ * is next to them. (0, 0) is where the map begins; `to` is where (x, y) goes.
+ */
+void ass_nv_image_small_copy(const ASS_Image *img, int x, int y, int w, int h,
+                             unsigned char *to, int stride);
+
 void ass_set_fast(ASS_Renderer *priv, int enable);
+
 void ass_set_threads(ASS_Renderer *priv, int threads);
 
 typedef struct ass_picture {
@@ -835,6 +928,14 @@ ASS_Track *ass_read_memory(ASS_Library *library, char *buf,
  * On all other systems there is no need for special considerations like that.
  */
 int ass_read_styles(ASS_Track *track, const char *fname, const char *codepage);
+
+/**
+ * \brief Like ass_add_font(), but the data is not copied: it has to stay as it
+ * is until ass_library_done() or ass_clear_fonts().
+ */
+#define ASS_NV_API_FONT_BORROWED 1
+void ass_add_font_borrowed(ASS_Library *library, const char *name, const char *data,
+                           int data_size);
 
 /**
  * \brief Add a memory font.

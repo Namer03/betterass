@@ -24,6 +24,7 @@ struct ba_map {
     pthread_mutex_t locks[BA_MAP_LOCKS];
 };
 
+uint64_t ba_hash(const void *data, size_t len);
 void ba_map_init(struct ba_map *map, size_t value_size, void (*drop)(void *value),
                  size_t (*size)(const void *value));
 bool ba_map_grow(struct ba_map *map);

@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -25,6 +26,12 @@ static double scale10(double v, int exp)
 double ba_strtod(const char *s, const char **end)
 {
     const char *p = s;
+    double quick;
+    if (ba_short_num(&p, &quick)) {
+        if (end)
+            *end = p;
+        return quick;
+    }
     while (*p == ' ' || (*p >= '\t' && *p <= '\r'))
         p++;
 
@@ -105,4 +112,25 @@ int32_t ba_dtoi32(double v)
     if (isnan(v) || v <= INT32_MIN || v >= INT32_MAX + 1LL)
         return INT32_MIN;
     return v;
+}
+
+#define SIGMAS 1024
+
+static double sigmas[SIGMAS];
+
+static void fill_sigmas(void)
+{
+    for (int i = 0; i < SIGMAS; i++)
+        sigmas[i] = expm1(i / 256.0) * 32;
+}
+
+void ba_sigma_init(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, fill_sigmas);
+}
+
+double ba_sigma(int step)
+{
+    return step >= 0 && step < SIGMAS ? sigmas[step] : expm1(step / 256.0) * 32;
 }

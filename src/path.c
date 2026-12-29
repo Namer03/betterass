@@ -5,7 +5,7 @@
 #include "cpu.h"
 #include "raster.h"
 
-#define DETAIL 0.06
+#define DETAIL 0.12
 
 void ba_path_free(struct ba_path *p)
 {
@@ -123,8 +123,9 @@ static void thin(const float *x, const float *y, int n, float tol, uint8_t *keep
 static bool add_contour(struct ba_path *out, const float *x, const float *y, int n, float tol,
                         uint8_t *keep, struct range *stack)
 {
-    memset(keep, 0, n + 1);
-    thin(x, y, n, tol, keep, stack);
+    memset(keep, !stack, n + 1);
+    if (stack)
+        thin(x, y, n, tol, keep, stack);
     int kept = 0;
     for (int i = 0; i < n; i++)
         kept += keep[i];
@@ -142,12 +143,36 @@ static bool add_contour(struct ba_path *out, const float *x, const float *y, int
     return true;
 }
 
-bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale)
+// The outline as it is. It must be made of lines only.
+bool ba_path_lines(struct ba_path *out, const struct ba_outline *o)
+{
+    if (!o->n_pts)
+        return true;
+    if (!ba_path_room(out, o->n_pts, 1))
+        return false;
+    for (int i = 0; i < o->n_pts; i++) {
+        out->x[i] = o->pts[i].x;
+        out->y[i] = o->pts[i].y;
+    }
+    out->n = o->n_pts;
+    for (int i = 0; i < o->n_segs; i++) {
+        if (!(o->segs[i] & SEG_END))
+            continue;
+        if (!ba_path_room(out, out->n, out->n_ends + 1))
+            return false;
+        out->end[out->n_ends++] = i + 1;
+    }
+    return true;
+}
+
+// `quick`: curves become as few lines as may be, but no point is left out for being on a
+// line between others. Finding those takes longer than it saves in a shape drawn once.
+bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale, bool quick)
 {
     double m[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     double tol = DETAIL / scale;
     struct ba_lines l = {0};
-    bool ok = ba_flatten(&l, o, m, tol / 2);
+    bool ok = ba_flatten(&l, o, m, quick ? tol : tol / 2);
     uint8_t *keep = malloc(l.n + 2);
     struct range *stack = malloc((l.n + 4) * sizeof(*stack));
     float *x = malloc(2 * (l.n + 1) * sizeof(*x)), *y = x + l.n + 1;
@@ -162,7 +187,7 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
         int n = i + 1 - from;
         x[n] = v[i].x1;
         y[n] = v[i].y1;
-        ok = add_contour(out, x, y, n, tol, keep, stack);
+        ok = add_contour(out, x, y, n, tol, keep, quick ? NULL : stack);
         from = i + 1;
     }
     if (ok && out->n) {

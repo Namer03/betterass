@@ -108,7 +108,7 @@ void ass_set_style_overrides(ASS_Library *lib, char **list)
         lib->overrides[i] = strdup(list[i]);
 }
 
-void ass_add_font(ASS_Library *lib, const char *name, const char *data, int size)
+static void add_font(ASS_Library *lib, const char *name, const char *data, int size, bool borrowed)
 {
     if (!name || !data || size <= 0)
         return;
@@ -118,21 +118,34 @@ void ass_add_font(ASS_Library *lib, const char *name, const char *data, int size
             return;
         lib->fonts = grown;
     }
-    struct ba_font_blob font = {strdup(name), malloc(size), size};
+    struct ba_font_blob font = {strdup(name), borrowed ? (char *) data : malloc(size), size, borrowed};
     if (!font.name || !font.data) {
         free(font.name);
-        free(font.data);
+        if (!borrowed)
+            free(font.data);
         return;
     }
-    memcpy(font.data, data, size);
+    if (!borrowed)
+        memcpy(font.data, data, size);
     lib->fonts[lib->n_fonts++] = font;
+}
+
+void ass_add_font(ASS_Library *lib, const char *name, const char *data, int size)
+{
+    add_font(lib, name, data, size, false);
+}
+
+void ass_add_font_borrowed(ASS_Library *lib, const char *name, const char *data, int size)
+{
+    add_font(lib, name, data, size, true);
 }
 
 void ass_clear_fonts(ASS_Library *lib)
 {
     for (int i = 0; i < lib->n_fonts; i++) {
         free(lib->fonts[i].name);
-        free(lib->fonts[i].data);
+        if (!lib->fonts[i].borrowed)
+            free(lib->fonts[i].data);
     }
     free(lib->fonts);
     lib->fonts = NULL;

@@ -28,6 +28,11 @@ double ba_clock_ms(void)
 #include <malloc.h>
 #include <windows.h>
 
+size_t ba_memory_share(size_t bytes)
+{
+    return bytes;
+}
+
 int ba_cpus(void)
 {
     SYSTEM_INFO info;
@@ -93,6 +98,19 @@ void ba_list_dir(const char *path, void (*visit)(void *ctx, const char *name), v
 
 #include <sys/mman.h>
 #include <unistd.h>
+
+size_t ba_memory_share(size_t bytes)
+{
+    static int known;
+    int mb = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (!mb) {
+        long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+        mb = pages > 0 && size > 0 ? pages / ((1 << 20) / size) : 1700;
+        mb = mb < 400 ? 400 : mb > 1700 ? 1700 : mb;
+        __atomic_store_n(&known, mb, __ATOMIC_RELAXED);
+    }
+    return bytes / 1700 * mb;
+}
 
 int ba_cpus(void)
 {
