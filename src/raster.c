@@ -12,7 +12,8 @@
 #define ALIGN 64
 #define BAND_CELLS (1 << 16)
 #define BLUR_KEEP 0.5
-#define HALF_FROM 0.4     // variance from which they are drawn at half of the size
+#define HALF_FROM 1.0     // variance from which they are drawn at half of the size
+#define HALF_BRIEF 0.4    // the same for what is seen in one frame: a little softer than it should be
 #define QUAD_FROM 2.5     // variance from which shapes are drawn at a quarter of the size
 #define BLANK 1
 #define FULL 2
@@ -1590,7 +1591,7 @@ static void aim_quad(struct ba_soft *s, double var_x, double var_y)
 }
 
 struct ba_soft ba_soft(double var_x,
- double var_y, int be)
+ double var_y, int be, bool brief)
 {
     struct ba_soft s = {.passes = be > 4 ? 0 : be};
     if (be > 4) {
@@ -1601,7 +1602,8 @@ struct ba_soft ba_soft(double var_x,
     double full_x = var_x, full_y = var_y;
     s.level_x = pick_level(&var_x);
     s.level_y = pick_level(&var_y);
-    if (!be && !s.level_x && !s.level_y && var_x >= HALF_FROM && var_y >= HALF_FROM) {
+    double half = brief ? HALF_BRIEF : HALF_FROM;
+    if (!be && !s.level_x && !s.level_y && var_x >= half && var_y >= half) {
         s.level_x = s.level_y = 1;
         var_x = fmax(var_x - 1, 0) / 4;
         var_y = fmax(var_y - 1, 0) / 4;

@@ -177,7 +177,7 @@ struct ba_rim {
 };
 
 struct ba_filter {
-    int flags, be, blur_x, blur_y, shadow_x, shadow_y;
+    int flags, be, blur_x, blur_y, shadow_x, shadow_y, brief;
 };
 
 struct ba_draw {

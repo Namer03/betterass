@@ -722,7 +722,8 @@ static void rim_job(void *ctx, int i, int worker)
     ASS_Renderer *r = ctx;
     struct ba_draw d = r->draws.v[r->rim_jobs.v[i]];
     struct ba_scratch *s = &r->scratch[worker];
-    struct ba_soft soft = ba_soft(variance(d.filter.blur_x), variance(d.filter.blur_y), d.filter.be);
+    struct ba_soft soft = ba_soft(variance(d.filter.blur_x), variance(d.filter.blur_y), d.filter.be,
+                                 d.filter.brief);
     d.x = d.rim_x;
     d.y = d.rim_y;
     raster_border(s, &d, &d.rim->b, &soft);
@@ -749,7 +750,7 @@ static void mask_job(void *ctx, int i, int worker)
     // the letter is only needed for the hole then, and the glow knows where it is
     bool hollow = round && round == d->n && p.cut_edge && !p.see_fill;
     p.fill = p.fill && !hollow;
-    const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be), sharp = {0};
+    const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be, d->filter.brief), sharp = {0};
     const struct ba_draw fill = cropped(d, &m->area, p.soft_fill), edge = cropped(d, &m->area, true);
     s->small = s->hollow && r->small && m->small && !p.cut_edge && !p.cut_shadow;
 

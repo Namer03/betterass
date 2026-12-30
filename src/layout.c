@@ -21,7 +21,6 @@
 #define WORTH_CROP 0.75
 #define SIGMA_STEPS 4
 #define SMALL_ENOUGH 0.125
-#define FLYING 16
 
 static inline double lesser(double a, double b)
 {
@@ -1296,7 +1295,8 @@ static struct ba_filter make_filter(const struct layout *t, const struct ba_look
 {
     double k = 2 / sqrt(log(256));
     double sx = l->blur * t->s->blur_x * k, sy = l->blur * t->s->blur_y * k;
-    struct ba_filter f = {flags, l->be, blur_step(sx), blur_step(sy), 0, 0};
+    struct ba_filter f = {flags, l->be, blur_step(sx), blur_step(sy), 0, 0,
+                          t->s->event->Duration <= BRIEF_EVENT};
     if (flags & MASK_SHADOW) {
         double x = l->shadow_x * t->s->border_x, y = l->shadow_y * t->s->border_y;
         f.shadow_x = ba_lrint(sx > 3 ? rint(x) * 8 : x * 8);
@@ -1349,7 +1349,7 @@ struct drawer {
     struct ba_draw *cur;
     struct bounds box;
     struct ba_dvec nudge, drift;
-    double steps, steps_x, steps_y, rim_steps;
+    double steps, rim_steps;
     int want;
     bool text;
     double left;
@@ -1389,10 +1389,10 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         return true;
 
     if (!d->cur->n) {
-        d->nudge = snap(center, d->steps_x, d->steps_y);
+        d->nudge = snap(center, d->steps, d->steps);
         d->cur->x = ba_floor(center.x + d->nudge.x);
         d->cur->y = ba_floor(center.y + d->nudge.y);
-        struct ba_dvec far = snap(center, lesser(d->rim_steps, d->steps_x), lesser(d->rim_steps, d->steps_y));
+        struct ba_dvec far = snap(center, d->rim_steps, d->rim_steps);
         d->cur->rim_x = ba_floor(center.x + far.x);
         d->cur->rim_y = ba_floor(center.y + far.y);
         d->drift = (struct ba_dvec) {far.x - d->nudge.x, far.y - d->nudge.y};
@@ -1642,14 +1642,6 @@ bool ba_repaint(struct ba_draw *w, const struct ba_look *looks)
     return draw_flags(l, w->effect) == w->filter.flags && seen_parts(w) == w->want;
 }
 
-// Nobody sees half a pixel in what moves FLYING pixels in 40 ms, or a quarter of one at
-// half the speed. The picture then serves for the next frames too.
-static double flying_steps(double speed)
-{
-    return 40 * speed >= FLYING ? 1 : 40 * speed >= FLYING * 0.45 ? 2 :
-           40 * speed >= FLYING * 0.22 ? 4 : 8;
-}
-
 static bool start_draw(struct drawer *d, const struct ba_cell *c)
 {
     struct ba_desk *desk = d->t->desk;
@@ -1676,14 +1668,7 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     bool sharp = (flags & MASK_BORDER) && !(flags & MASK_BOX);
     double fine = sharp ? 8 : steps;
     d->steps = fine;
-    double most = flying_steps(hypot(d->t->s->speed_x * d->t->s->screen_x,
-                                     d->t->s->speed_y * d->t->s->screen_y));
-    // Text that shakes, a new line for each frame: a quarter of a pixel is not to be seen
-    // there, and the same letters are found again much more often.
     d->text = c->drawing < 0;
-    if (d->text && d->t->s->event->Duration <= BRIEF_EVENT)
-        most = lesser(most, 4);
-    d->steps_x = d->steps_y = lesser(fine, most);
     d->rim_steps = steps;
     d->cur->moves = d->t->s->speed_x > 0 || d->t->s->speed_y > 0;
     d->want = d->cur->want = desk->ahead ? 7 : seen_parts(d->cur);

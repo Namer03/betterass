@@ -171,7 +171,7 @@ void ba_letter_job(void *ctx, int i, int worker)
         sketch_letter(s, l);
         return;
     }
-    struct ba_soft soft = ba_soft(l->var_x, l->var_y, 0);
+    struct ba_soft soft = ba_soft(l->var_x, l->var_y, 0, false);
     struct ba_bitmap side[2] = {0};
     for (int k = 0; k < 2; k++) {
         if (side_path(s, l, k))

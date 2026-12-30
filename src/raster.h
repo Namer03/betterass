@@ -82,7 +82,7 @@ bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h);
 bool ba_bitmap_alloc_map(struct ba_bitmap *b, int x, int y, int w, int h);
 void ba_bitmap_classify(struct ba_bitmap *b);
 void ba_bitmap_free(struct ba_bitmap *b);
-struct ba_soft ba_soft(double var_x, double var_y, int be);
+struct ba_soft ba_soft(double var_x, double var_y, int be, bool brief);
 struct ba_rect ba_soft_crop(struct ba_rect crop, const struct ba_soft *soft);
 bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop,
                     const struct ba_soft *soft);
