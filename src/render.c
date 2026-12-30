@@ -23,6 +23,7 @@
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
 #define KEEP_BRIEF 2
+#define KEEP_ONCE 24     // letters that were seen in one frame only: some shake, and come back
 #define COUNTED 6
 #define SWEEPS 11
 #define SPARE_FRAMES 64
@@ -1120,7 +1121,7 @@ static void sweep_map(void *ctx, int i, int worker)
     };
     if (i < COUNTED) {
         s->freed[i] = maps[i] == &r->masks ?
-            ba_map_tidy_marked(maps[i], r->frame, s->age, KEEP_BRIEF, 2) :
+            ba_map_tidy_marked(maps[i], r->frame, s->age, KEEP_BRIEF, KEEP_ONCE, 2) :
             ba_map_tidy_brief(maps[i], r->frame, s->age,
                               maps[i] == &r->letters ? s->age : KEEP_BRIEF, 2);
         return;
@@ -1128,7 +1129,7 @@ static void sweep_map(void *ctx, int i, int worker)
     uint32_t limit = maps[i] == &r->programs ? PROGRAM_LIMIT : r->shape_limit, n = maps[i]->n;
     uint32_t age = n > limit ? KEEP_FRAMES : n > limit / 2 ? 8 * KEEP_FRAMES :
                    maps[i] == &r->programs ? FORGET_LINES : FORGET_FRAMES;
-    ba_map_tidy_marked(maps[i], r->frame, age, KEEP_BRIEF, 16);
+    ba_map_tidy_marked(maps[i], r->frame, age, KEEP_BRIEF, age, 16);
 }
 
 static void trim_caches(ASS_Renderer *r)

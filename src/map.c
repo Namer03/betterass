@@ -192,8 +192,8 @@ size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t shar
     return ba_map_tidy_brief(map, now, age, age, share);
 }
 
-static size_t tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief, bool marked,
-                   uint32_t share)
+static size_t tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
+                   uint32_t other, uint32_t share)
 {
     size_t freed = 0;
     if (!map->n)
@@ -207,7 +207,7 @@ static size_t tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brie
         while (*link) {
             struct ba_node *n = *link;
             uint32_t idle = now - n->used;
-            uint32_t earned = (marked && !n->brief ? age : brief) + 4 * (n->used - n->born);
+            uint32_t earned = (n->brief ? brief : other) + 4 * (n->used - n->born);
             if (idle <= age && idle <= earned) {
                 link = &n->next;
                 continue;
@@ -226,13 +226,13 @@ static size_t tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brie
 size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
                          uint32_t share)
 {
-    return tidy(map, now, age, brief, false, share);
+    return tidy(map, now, age, brief, brief, share);
 }
 
 size_t ba_map_tidy_marked(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
-                          uint32_t share)
+                          uint32_t once, uint32_t share)
 {
-    return tidy(map, now, age, brief, true, share);
+    return tidy(map, now, age, brief, once, share);
 }
 
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now)

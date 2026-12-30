@@ -41,7 +41,7 @@ size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_
                          uint32_t share);
 // The same, but only what ba_map_brief() was called for can go after `brief`.
 size_t ba_map_tidy_marked(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
-                          uint32_t share);
+                          uint32_t once, uint32_t share);
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now);
 void ba_map_clear(struct ba_map *map);
 void ba_map_free(struct ba_map *map);

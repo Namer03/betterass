@@ -1679,6 +1679,25 @@ static bool make_taps(struct taps *k, double var)
     return true;
 }
 
+#ifndef BA_NEON
+// Written out, as the compiler makes mostly shuffles of the plain loops.
+typedef uint8_t narrow16 __attribute__((vector_size(16)));
+typedef uint16_t wide16 __attribute__((vector_size(32)));
+
+INLINE wide16 load16(const uint8_t *s)
+{
+    narrow16 v;
+    memcpy(&v, s, sizeof(v));
+    return __builtin_convertvector(v, wide16);
+}
+
+INLINE void store16(uint8_t *d, wide16 v)
+{
+    narrow16 out = __builtin_convertvector(v, narrow16);
+    memcpy(d, &out, sizeof(out));
+}
+#endif
+
 INLINE void weigh8(uint8_t *restrict d, const uint8_t *restrict s, ptrdiff_t step,
                    const uint8_t *w, int r, int n)
 {
@@ -1686,17 +1705,13 @@ INLINE void weigh8(uint8_t *restrict d, const uint8_t *restrict s, ptrdiff_t ste
     neon_weigh8(d, s, step, w, r, n);
 #else
     for (int i = 0; i < n; i += 16) {
-        uint16_t sum[16];
         const uint8_t *c = s + r * step + i;
-        for (int j = 0; j < 16; j++)
-            sum[j] = c[j] * w[0] + 128;
+        wide16 sum = load16(c) * (uint16_t) w[0] + 128;
         for (int t = 1; t <= r; t++) {
-            const uint8_t *a = c - t * step, *b = c + t * step;
-            for (int j = 0; j < 16; j++)
-                sum[j] += ((a[j] + b[j] + (t & 1)) >> 1) * 2 * w[t];
+            wide16 pair = load16(c - t * step) + load16(c + t * step);
+            sum += ((pair + (uint16_t) (t & 1)) >> 1) * (uint16_t) (2 * w[t]);
         }
-        for (int j = 0; j < 16; j++)
-            d[i + j] = sum[j] >> 8;
+        store16(d + i, sum >> 8);
     }
 #endif
 }
@@ -2516,6 +2531,42 @@ void ba_split_free(struct ba_bitmap *soft, struct ba_bitmap *cut)
     ba_bitmap_free(cut);
 }
 
+#define SMALL_SIDE 96
+#define SMALL_LINE (SMALL_SIDE + 48)
+
+INLINE void copy16(uint8_t *restrict d, const uint8_t *restrict s)
+{
+#ifdef BA_NEON
+    vst1q_u8(d, vld1q_u8(s));
+#else
+    memcpy(d, s, 16);
+#endif
+}
+
+// Of a small bitmap all is filtered: sorting its cells takes longer than it saves.
+KERNEL("avx2", void, blur_small,
+       (struct ba_bitmap *restrict out, const struct ba_bitmap *restrict in,
+        const struct taps *kx, const struct taps *ky, uint8_t *mem),
+       (out, in, kx, ky, mem))
+{
+    int rx = kx->r, ry = ky->r, w = align_up(in->w, 16), n = align_up(out->w, 16);
+    // `in` with blank rows around it, and room for one line with blank ends
+    uint8_t *line = mem + (size_t) SMALL_LINE * (in->h + 4 * CELL_TAPS);
+    uint8_t *row = mem + (size_t) SMALL_LINE * 2 * ry;
+    memset(line, 0, 2 * SMALL_LINE);
+    memset(mem, 0, (size_t) SMALL_LINE * 2 * ry);
+    for (int y = 0; y < in->h; y++, row += SMALL_LINE) {
+        for (int x = 0; x < w; x += 16)
+            copy16(row + x, in->px + (size_t) y * in->stride + x);
+        memset(row + in->w, 0, 16);
+    }
+    memset(row, 0, (size_t) SMALL_LINE * 2 * ry);
+    for (int y = 0; y < out->h; y++) {
+        weigh_line(line + 16, mem + (size_t) y * SMALL_LINE, SMALL_LINE, ky, w);
+        weigh_line(out->px + (size_t) y * out->stride, line + 16 - 2 * rx, 1, kx, n);
+    }
+}
+
 static bool blur_cells(struct ba_scratch *s, struct ba_bitmap *b, double var_x, double var_y,
                        int level, bool *done)
 {
@@ -2528,6 +2579,18 @@ static bool blur_cells(struct ba_scratch *s, struct ba_bitmap *b, double var_x, 
     if (b->w >= INT32_MAX >> (level + 1) || b->h >= INT32_MAX >> (level + 1) ||
         !alloc_bitmap(&out, b->x - rx, b->y - ry, b->w + 2 * rx, b->h + 2 * ry, true))
         return false;
+    if (!level && !b->cells && out.w <= SMALL_SIDE && out.h <= SMALL_SIDE) {
+        if (!cell_room(s, (SMALL_SIDE + 48) * (SMALL_SIDE + 4 * CELL_TAPS + 2))) {
+            ba_bitmap_free(&out);
+            return false;
+        }
+        blur_small(&out, b, &job.kx, &job.ky, s->cells);
+        memset(out.flat, 2, (size_t) out.flat_cols * ((out.h + 15) / 16));
+        ba_bitmap_free(b);
+        *b = out;
+        *done = true;
+        return true;
+    }
     int size = align_up(cells_of(out.w), 8) + 9;
     size_t classes = align_up(3 * size, 16), line = align_up(out.w + 96, 16);
     size_t work = classes + (1 + CELL + 2 * CELL_TAPS) * line, maps = 0;

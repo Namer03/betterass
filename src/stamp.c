@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "cpu.h"
+#include "neon.h"
 #include "stamp.h"
 
 #define FINER 1.5
@@ -10,7 +11,7 @@
 #define PIXEL (1.0 / 12)
 #define MARGIN 3
 #define POINTS 40
-#define POINT_COST 5
+#define POINT_COST 20
 #define MOST_TEXELS (1 << 16)
 #define MOST_BEND 1
 
@@ -213,12 +214,67 @@ bool ba_stamp_aim(struct ba_cast *c, const struct ba_stamp *t, const double m[3]
     return true;
 }
 
+// How many pixels add_span() writes at once.
+#ifdef BA_NEON
+#define SPAN 8
+#else
+#define SPAN LANES
+#endif
+
 struct walk {
     int32_t u, v, du, dv;
 };
 
 typedef uint8_t bytes __attribute__((vector_size(LANES)));
 
+#ifdef BA_NEON
+#define LOAD(to, at, lane) vld4_lane_u8((const uint8_t *) (px + (at)), to, lane)
+
+// The same as below. px holds each pixel with the one under it, so one load gets all four.
+INLINE void add_span(uint8_t *restrict d, const uint16_t *restrict px, int w, int h,
+                     struct walk k, int n)
+{
+    const int32x4_t zero = vdupq_n_s32(0);
+    const int32x4_t lane = vmovl_s16(vcreate_s16(UINT64_C(0x0003000200010000)));
+    int32x4_t du = vdupq_n_s32(k.du), dv = vdupq_n_s32(k.dv);
+    int32x4_t u0 = vmlaq_s32(vdupq_n_s32(k.u), lane, du), u1 = vaddq_s32(u0, vshlq_n_s32(du, 2));
+    int32x4_t v0 = vmlaq_s32(vdupq_n_s32(k.v), lane, dv), v1 = vaddq_s32(v0, vshlq_n_s32(dv, 2));
+    du = vshlq_n_s32(du, 3);
+    dv = vshlq_n_s32(dv, 3);
+    const uint16x8_t right = vdupq_n_u16(w - 1), low = vdupq_n_u16(h - 1);
+    for (int x = 0; x < n; x += 8) {
+        uint16x8x2_t u = vuzpq_u16(vreinterpretq_u16_s32(vmaxq_s32(u0, zero)),
+                                   vreinterpretq_u16_s32(vmaxq_s32(u1, zero)));
+        uint16x8x2_t v = vuzpq_u16(vreinterpretq_u16_s32(vmaxq_s32(v0, zero)),
+                                   vreinterpretq_u16_s32(vmaxq_s32(v1, zero)));
+        uint8x8_t fx = vshrn_n_u16(u.val[0], 8), fy = vshrn_n_u16(v.val[0], 8);
+        uint16x8_t at = vmlaq_n_u16(vminq_u16(u.val[1], right), vminq_u16(v.val[1], low), w);
+        uint32x4_t pairs = vreinterpretq_u32_u16(at);
+        uint32_t a = vgetq_lane_u32(pairs, 0), b = vgetq_lane_u32(pairs, 1);
+        uint32_t c = vgetq_lane_u32(pairs, 2), e = vgetq_lane_u32(pairs, 3);
+        uint8x8x4_t t;
+        t.val[0] = t.val[1] = t.val[2] = t.val[3] = vdup_n_u8(0);
+        t = LOAD(t, (uint16_t) a, 0);
+        t = LOAD(t, a >> 16, 1);
+        t = LOAD(t, (uint16_t) b, 2);
+        t = LOAD(t, b >> 16, 3);
+        t = LOAD(t, (uint16_t) c, 4);
+        t = LOAD(t, c >> 16, 5);
+        t = LOAD(t, (uint16_t) e, 6);
+        t = LOAD(t, e >> 16, 7);
+        uint8x8_t here = vshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(t.val[0], 8), t.val[1], fy),
+                                              t.val[0], fy), 8);
+        uint8x8_t next = vshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(t.val[2], 8), t.val[3], fy),
+                                              t.val[2], fy), 8);
+        uint8x8_t mixed = vrshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(here, 8), next, fx), here, fx), 8);
+        vst1_u8(d + x, vqadd_u8(vld1_u8(d + x), mixed));
+        u0 = vaddq_s32(u0, du);
+        u1 = vaddq_s32(u1, du);
+        v0 = vaddq_s32(v0, dv);
+        v1 = vaddq_s32(v1, dv);
+    }
+}
+#else
 KERNEL("avx2", void, add_span,
        (uint8_t *restrict d, const uint16_t *restrict px, int w, int h, struct walk k, int n),
        (d, px, w, h, k, n))
@@ -256,6 +312,7 @@ KERNEL("avx2", void, add_span,
         v += k.dv * LANES;
     }
 }
+#endif
 
 static void clip_walk(double *from, double *to, double at, double step, double most)
 {
@@ -270,6 +327,58 @@ static void clip_walk(double *from, double *to, double at, double step, double m
     *to = hi < *to ? hi : *to;
 }
 
+// For letters that are upright, turned or tilted, but do not get nearer along a row: then
+// all of a row follows from the row before it.
+static void cast_rows(struct ba_bitmap *out, const struct ba_cast *c, int x0, int y0, int n, int y1)
+{
+    const struct ba_stamp *t = c->stamp;
+    const double (*m)[3] = c->m;
+    double px = x0 + 0.5, py = y0 + 0.5, at[3];
+    for (int i = 0; i < 3; i++)
+        at[i] = m[i][0] * px + m[i][1] * py + m[i][2];
+    // a row along one side of the stamp is in all the way, or not at all
+    bool level_u = fabs(m[0][0]) < 1e-6 * at[2], level_v = fabs(m[1][0]) < 1e-6 * at[2];
+    double per_u = level_u ? 0 : 1 / m[0][0], per_v = level_v ? 0 : 1 / m[1][0];
+    bool left_u = per_u < 0, left_v = per_v < 0;
+    uint8_t *d = out->px + (size_t) (y0 - out->y) * out->stride + x0 - out->x;
+    int skew = (x0 - out->x) % SPAN;
+    bool tilted = m[2][1] != 0;
+    double k = 65536 / at[2], wide = t->w * at[2], tall = t->h * at[2];
+    for (int y = y0; y < y1; y++, d += out->stride) {
+        if (tilted) {
+            k = 65536 / at[2];
+            wide = t->w * at[2];
+            tall = t->h * at[2];
+        }
+        // where it enters and leaves the stamp
+        double from = 0, to = n;
+        if (!level_u) {
+            double a = (left_u ? wide - at[0] : -at[0]) * per_u, b = (left_u ? -at[0] : wide - at[0]) * per_u;
+            from = a > from ? a : from;
+            to = b < to ? b : to;
+        } else if (at[0] <= 0 || at[0] >= wide) {
+            to = -1;
+        }
+        if (!level_v) {
+            double a = (left_v ? tall - at[1] : -at[1]) * per_v, b = (left_v ? -at[1] : tall - at[1]) * per_v;
+            from = a > from ? a : from;
+            to = b < to ? b : to;
+        } else if (at[1] <= 0 || at[1] >= tall) {
+            to = -1;
+        }
+        if (from < to) {
+            int a = from, b = to + 1;
+            b = b < n ? b : n;
+            a -= (skew + a) % SPAN;
+            double du = m[0][0] * k, dv = m[1][0] * k;
+            struct walk w = {at[0] * k + a * du, at[1] * k + a * dv, du, dv};
+            add_span(d + a, t->px, t->w, t->h, w, b - a);
+        }
+        for (int i = 0; i < 3; i++)
+            at[i] += m[i][1];
+    }
+}
+
 static void cast(struct ba_bitmap *out, const struct ba_cast *c)
 {
     const struct ba_stamp *t = c->stamp;
@@ -280,7 +389,14 @@ static void cast(struct ba_bitmap *out, const struct ba_cast *c)
     y1 = y1 < out->y + out->h ? y1 : out->y + out->h;
     int n = x1 - x0;
     bool flat = !m[2][0] && !m[2][1];
-    double px = x0 + 0.5, k = 1 / m[2][2], per = 1.0 / n;
+    double px = x0 + 0.5, z = m[2][0] * px + m[2][1] * (y0 + 0.5) + m[2][2];
+    // less than 1/256 of a pixel of the stamp along a row
+    if (n > 0 && z > 0 && fabs(m[2][0]) * n * (t->w + t->h) < z / 256 &&
+        fabs(m[0][0]) + fabs(m[1][0]) > 1e-3 * z) {
+        cast_rows(out, c, x0, y0, n, y1);
+        return;
+    }
+    double k = 1 / m[2][2], per = 1.0 / n;
     double du = m[0][0] * k, dv = m[1][0] * k;
     for (int y = y0; y < y1; y++) {
         double py = y + 0.5, u = m[0][0] * px + m[0][1] * py + m[0][2];
@@ -304,7 +420,7 @@ static void cast(struct ba_bitmap *out, const struct ba_cast *c)
             continue;
         int a = from, b = to + 1;
         b = b < n ? b : n;
-        a -= (x0 - out->x + a) % LANES;
+        a -= (x0 - out->x + a) % SPAN;
         struct walk w = {(u + a * du) * 65536, (v + a * dv) * 65536, du * 65536, dv * 65536};
         add_span(out->px + (size_t) (y - out->y) * out->stride + x0 - out->x + a,
                  t->px, t->w, t->h, w, b - a);
