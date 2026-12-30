@@ -689,8 +689,11 @@ void ass_nv_set_memory(void *(*get)(size_t size), int (*give)(void *ptr, size_t 
  * by how much: 2 or 4. 0 if it is an ordinary image; else its bitmap must not be read.
  * *w, *h: the size, enlarged, of what the map of ass_nv_image_flat() is for. The image can
  * end inside of a block only at an edge of the frame.
+ * A sign with a clip shape can come as two images: a small one, and an ordinary one with what
+ * the edge of the clip goes through. Blocks that are in the other one are 3 in the map: skip
+ * them, and do not draw across them.
  */
-#define ASS_NV_API_SMALL 1
+#define ASS_NV_API_SMALL 2
 #define ASS_NV_SMALL 2
 int ass_nv_image_small(const ASS_Image *img, int *w, int *h);
 

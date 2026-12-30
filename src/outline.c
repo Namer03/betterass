@@ -2,8 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "num.h"
 #include "outline.h"
+#include "spare.h"
 
 static bool in_range(int64_t v)
 {
@@ -16,7 +18,7 @@ static bool grow(void *arr, int *cap, int need, size_t size)
         return true;
     int want = *cap * 2 > need ? *cap * 2 : need + 16;
     void **slot = arr;
-    void *grown = realloc(*slot, want * size);
+    void *grown = ba_crumb_resize(*slot, want * size);
     if (!grown)
         return false;
     *slot = grown;
@@ -53,8 +55,8 @@ bool ba_outline_rect(struct ba_outline *o, int x0, int y0, int x1, int y1)
 
 void ba_outline_free(struct ba_outline *o)
 {
-    free(o->pts);
-    free(o->segs);
+    ba_crumb_free(o->pts);
+    ba_crumb_free(o->segs);
     *o = (struct ba_outline) {0};
 }
 
@@ -175,12 +177,16 @@ struct node {
 struct nodes {
     struct node *v;
     int n, cap;
+    size_t room;
 };
 
 static bool push_node(struct nodes *l, enum node_type type, struct ba_vec p)
 {
-    if (!grow(&l->v, &l->cap, l->n + 1, sizeof(*l->v)))
-        return false;
+    if (l->n == l->cap) {
+        if (!ba_spare_grow(&l->v, &l->room, (l->n + 1) * sizeof(*l->v), l->n * sizeof(*l->v)))
+            return false;
+        l->cap = l->room / sizeof(*l->v);
+    }
     l->v[l->n++] = (struct node) {p, type};
     return true;
 }
@@ -358,7 +364,8 @@ bool ba_outline_from_drawing(struct ba_outline *o, struct ba_rect *box,
         box->y1 = p.y > box->y1 ? p.y : box->y1;
     }
 
-    bool started = false, ok = true;
+    bool started = false, ok = !l.n || (grow(&o->pts, &o->cap_pts, l.n, sizeof(*o->pts)) &&
+                                        grow(&o->segs, &o->cap_segs, l.n, 1));
     struct ba_vec pen = {0, 0};
     for (int i = 0; i < l.n && ok; i++) {
         switch (l.v[i].type) {
@@ -390,7 +397,8 @@ bool ba_outline_from_drawing(struct ba_outline *o, struct ba_rect *box,
     }
     if (ok && started)
         ok = ba_outline_seg(o, SEG_LINE | SEG_END);
-    free(l.v);
+    if (l.v)
+        ba_spare_put((uint8_t *) l.v, l.room);
     if (!ok)
         ba_outline_free(o);
     return ok;
@@ -398,10 +406,20 @@ bool ba_outline_from_drawing(struct ba_outline *o, struct ba_rect *box,
 
 bool ba_line_add(struct ba_lines *l, double x0, double y0, double x1, double y1)
 {
-    if (!grow(&l->v, &l->cap, l->n + 1, sizeof(*l->v)))
-        return false;
+    if (l->n == l->cap) {
+        if (!ba_spare_grow(&l->v, &l->room, (l->n + 1) * sizeof(*l->v), l->n * sizeof(*l->v)))
+            return false;
+        l->cap = l->room / sizeof(*l->v);
+    }
     l->v[l->n++] = (struct ba_line) {x0, y0, x1, y1};
     return true;
+}
+
+void ba_lines_free(struct ba_lines *l)
+{
+    if (l->v)
+        ba_spare_put((uint8_t *) l->v, l->room);
+    *l = (struct ba_lines) {0};
 }
 
 static inline double dist(double x, double y)
@@ -452,6 +470,11 @@ static bool walk_segment(const struct ba_dvec *p, int kind, struct ba_dvec k, do
             return false;
     }
     return emit(ctx, p[3]);
+}
+
+bool ba_walk(const struct ba_dvec *p, int kind, double tol, ba_emit emit, void *ctx)
+{
+    return walk_segment(p, kind, (struct ba_dvec) {1, 1}, tol, emit, ctx);
 }
 
 struct line_sink {
@@ -665,6 +688,44 @@ int ba_outline_turn(const struct ba_outline *o)
     return flips_x <= 2 && flips_y <= 2 ? turn : 0;
 }
 
+static double turned(const struct ba_vec *p, int n)
+{
+    struct ba_dvec last = {0}, first = {0};
+    double sum = 0;
+    for (int i = 0; i <= n; i++) {
+        struct ba_vec a = p[i % n], b = p[(i + 1) % n];
+        struct ba_dvec d = {(double) b.x - a.x, (double) b.y - a.y};
+        if (i == n)
+            d = first;
+        if (!d.x && !d.y)
+            continue;
+        if (first.x || first.y)
+            sum += atan2(last.x * d.y - last.y * d.x, last.x * d.x + last.y * d.y);
+        else
+            first = d;
+        last = d;
+    }
+    return sum;
+}
+
+int ba_outline_way(const struct ba_outline *o)
+{
+    int at = 0, n = 0, way = 0;
+    for (int i = 0; i < o->n_segs; i++) {
+        n += o->segs[i] & SEG_COUNT;
+        if (!(o->segs[i] & SEG_END))
+            continue;
+        double sum = n > 2 ? turned(o->pts + at, n) : 0;
+        int one = fabs(sum - 2 * M_PI) < 0.01 ? 1 : fabs(sum + 2 * M_PI) < 0.01 ? -1 : 0;
+        if (!one || one == -way)
+            return 0;
+        way = one;
+        at += n;
+        n = 0;
+    }
+    return n ? 0 : way;
+}
+
 bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
                double sx, double sy, double bx, double by, double tol, int turn)
 {
@@ -701,7 +762,7 @@ bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
             fresh = true;
         }
     }
-    free(poly.v);
+    ba_crumb_free(poly.v);
     if (!ok) {
         ba_outline_free(&out[0]);
         ba_outline_free(&out[1]);

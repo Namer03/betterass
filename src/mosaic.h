@@ -10,6 +10,14 @@ struct ba_mosaic {
     char *sample;
 };
 
+// What a cell and the first byte after it have to look like, for comparing many at a time.
+struct ba_tile_look {
+    uint8_t plain[64], plain_mask[64], tint[64], tint_mask[64];
+    int tell, tell_tint;    // the byte that tells the two apart and its value in a tinted one
+    int blocks;             // of 16 bytes, 0 if there is no such way
+    bool known;
+};
+
 struct ba_tiler {
     struct ba_mosaic m;
     int row_room, col;
@@ -18,6 +26,7 @@ struct ba_tiler {
     char scale;
     char cell[64], plain[96], tint[96];
     int cell_len, plain_len, tint_len, hole;
+    struct ba_tile_look look;
 };
 
 size_t ba_tiler_feed(struct ba_tiler *t, const char *text, size_t len, bool last);

@@ -60,6 +60,7 @@ struct ba_line {
 struct ba_lines {
     struct ba_line *v;
     int n, cap;
+    size_t room;
 };
 
 bool ba_outline_point(struct ba_outline *o, struct ba_vec p);
@@ -72,9 +73,16 @@ bool ba_outline_rotate90(struct ba_outline *o, int32_t dx, int32_t dy);
 struct ba_rect ba_outline_cbox(const struct ba_outline *o);
 void ba_outline_free(struct ba_outline *o);
 
+void ba_lines_free(struct ba_lines *l);
 bool ba_line_add(struct ba_lines *l, double x0, double y0, double x1, double y1);
+typedef bool (*ba_emit)(void *ctx, struct ba_dvec p);
+// Hands on the points after the first one.
+bool ba_walk(const struct ba_dvec *p, int kind, double tol, ba_emit emit, void *ctx);
 bool ba_flatten(struct ba_lines *l, const struct ba_outline *o,
                 double m[3][3], double tol);
 int ba_outline_turn(const struct ba_outline *o);
+// 1 or -1 if each contour goes round once and all the same way: no holes, no loops. Then the
+// border's outer side covers its inner side, however wide it is.
+int ba_outline_way(const struct ba_outline *o);
 bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
                double sx, double sy, double bx, double by, double tol, int turn);

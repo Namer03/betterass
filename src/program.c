@@ -1,9 +1,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "num.h"
 #include "cpu.h"
 #include "program.h"
+#include "spare.h"
 
 #define MAX_ARGS 7
 
@@ -531,17 +533,21 @@ struct ba_program *ba_compile(const char *text, size_t len)
     struct census n = {.spans = 1};
     count_more(&n, text, len);
     size_t tags = n.tags, anims = n.anims, spans = n.spans;
-    struct ba_program *prog = malloc(sizeof(*prog) + tags * sizeof(*prog->ops) +
-                                     anims * sizeof(*prog->anims) +
-                                     spans * sizeof(*prog->spans) + len * sizeof(*prog->cps));
+    size_t room, most = sizeof(struct ba_program) + tags * sizeof(struct ba_op) +
+                        anims * sizeof(struct ba_anim) + spans * sizeof(struct ba_span) +
+                        len * sizeof(uint32_t);
+    struct ba_program *prog = (struct ba_program *) ba_spare_get(most, &room);
     if (!prog)
         return NULL;
     *prog = (struct ba_program) {.text = text, .hard_overrides = has_hard_overrides(text)};
     lay(prog, tags, anims, spans);
     compile_text(prog, n.last_open, n.last_brace, text + len);
-    struct ba_program *fit = realloc(prog, (char *) (prog->cps + prog->n_cps) - (char *) prog);
-    if (!fit)
-        return prog;
-    lay(fit, tags, anims, spans);
+    size_t size = (char *) (prog->cps + prog->n_cps) - (char *) prog;
+    struct ba_program *fit = ba_crumb_get(size);
+    if (fit) {
+        memcpy(fit, prog, size);
+        lay(fit, tags, anims, spans);
+    }
+    ba_spare_put((uint8_t *) prog, room);
     return fit;
 }

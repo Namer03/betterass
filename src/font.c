@@ -44,6 +44,14 @@ struct entry {
 #endif
 };
 
+#define TV_FILES (25 * 3 * 2)
+
+// A font file kept open to look for characters in.
+struct probe {
+    FT_Face face;
+    bool tried;
+};
+
 struct ba_fonts {
     pthread_mutex_t lock;
     ASS_Library *lib;
@@ -58,6 +66,9 @@ struct ba_fonts {
     struct ba_sysfont *sys;
     struct names searched;
     unsigned search;
+    uint32_t nowhere[64];       // characters that no font of the TV has
+    unsigned n_nowhere;
+    struct probe default_probe, tv[TV_FILES];
 #ifdef BA_FONTCONFIG
     FcConfig *fc;
     pthread_t sorter;
@@ -710,6 +721,65 @@ static struct entry *match_family(struct ba_fonts *f, const char *family,
     return e;
 }
 
+#ifndef _WIN32
+static bool file_covers(struct ba_fonts *f, struct probe *p, const char *path, uint32_t cp)
+{
+    if (!p->tried) {
+        p->tried = true;
+        if (open_face(f->ft, path, 0, &p->face))
+            p->face = NULL;
+        else
+            pick_charmap(p->face);
+    }
+    return p->face && char_index(p->face, cp);
+}
+
+// A Samsung TV has no font provider, but fonts for most scripts, always in the same place.
+// Elsewhere there are no such files. For a character that neither the file's own fonts
+// nor the default font have; what was found once is kept.
+static struct entry *tv_font(struct ba_fonts *f, unsigned bold, uint32_t cp)
+{
+    static const char dir[] = "/usr/share/fonts/";
+    static const char *const names[] = {
+        "SamsungOneUI", "SamsungOneUIJP", "SamsungOneUIKorean", "SamsungOneUISCN",
+        "SamsungOneUITCN", "SamsungOneFallbackVD", "SamsungOneUIArabic",
+        "SamsungOneUIHebrew", "SamsungOneUIThai", "SamsungOneUIDevanagari",
+        "SamsungOneUIArmenian", "SamsungOneUIGeorgian", "SamsungOneUIBangla",
+        "SamsungOneUIGujarati", "SamsungOneUIGurmukhi", "SamsungOneUIKannada",
+        "SamsungOneUIKhmer", "SamsungOneUILao", "SamsungOneUIMalayalam",
+        "SamsungOneUIMyanmar", "SamsungOneUIOdia", "SamsungOneUISinhala",
+        "SamsungOneUITamil", "SamsungOneUITelugu", "SamsungOneUIEthiopic",
+    };
+    static const char *const weights[2][3] = {{"400", "450", "300"}, {"600", "700", "400"}};
+    if (!cp || (f->default_path && file_covers(f, &f->default_probe, f->default_path, cp)))
+        return NULL;
+    unsigned kept = f->n_nowhere < 64 ? f->n_nowhere : 64;
+    for (unsigned i = 0; i < kept; i++) {
+        if (f->nowhere[i] == cp)
+            return NULL;
+    }
+    char path[128];
+    _Static_assert(sizeof(names) / sizeof(names[0]) * 6 == TV_FILES, "a place for each file");
+    for (unsigned n = 0; n < TV_FILES / 2; n++) {
+        snprintf(path, sizeof(path), "%s%s-%s.ttf", dir, names[n / 3],
+                 weights[bold >= 600][n % 3]);
+        if (!file_covers(f, &f->tv[n + (bold >= 600 ? TV_FILES / 2 : 0)], path, cp))
+            continue;
+        f->search++;
+        add_file(&(struct wanted) {f, NULL}, path, 0, NULL);
+        for (int i = 0; i < f->n_entries; i++) {
+            struct entry *e = &f->entries[i];
+            if (e->path && !strcmp(e->path, path)) {
+                ba_msg(f->lib, 4, "Glyph 0x%X from the TV's %s", cp, path);
+                return e;
+            }
+        }
+    }
+    f->nowhere[f->n_nowhere++ % 64] = cp;
+    return NULL;
+}
+#endif
+
 static struct entry *select_entry(struct ba_fonts *f, const struct ba_font *font, uint32_t cp)
 {
     struct entry *e = NULL;
@@ -727,6 +797,10 @@ static struct entry *select_entry(struct ba_fonts *f, const struct ba_font *font
     if (!e)
         e = system_fallback(f, *font->family ? font->family : "sans-serif",
                             font->bold, font->italic, cp);
+#ifndef _WIN32
+    if (!e)
+        e = tv_font(f, font->bold, cp);
+#endif
     return e;
 }
 
@@ -1189,6 +1263,12 @@ void ba_fonts_free(struct ba_fonts *f)
     for (int i = 0; i < f->n_entries; i++)
         free_entry(&f->entries[i]);
     free(f->entries);
+    if (f->default_probe.face)
+        FT_Done_Face(f->default_probe.face);
+    for (int i = 0; i < TV_FILES; i++) {
+        if (f->tv[i].face)
+            FT_Done_Face(f->tv[i].face);
+    }
     names_free(&f->searched);
     ba_sysfont_close(f->sys);
     free(f->default_family);

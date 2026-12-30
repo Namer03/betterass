@@ -30,4 +30,4 @@ bool ba_stamp_pack(struct ba_stamp *t, const struct ba_bitmap *b, double scale);
 bool ba_stamp_place(struct ba_cast *c, const struct ba_stamp *t, const double m[3][3]);
 struct ba_rect ba_stamp_box(const struct ba_cast *casts, int n, struct ba_rect crop);
 bool ba_stamp_draw(struct ba_bitmap *out, const struct ba_cast *casts, int n,
-                   struct ba_rect crop);
+                   struct ba_rect crop, bool map);

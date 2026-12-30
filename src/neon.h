@@ -122,6 +122,23 @@ NEON_INLINE void neon_classify(uint8_t *cls, const uint8_t *px, ptrdiff_t stride
                          vand_u8(neon_any8(any), vdup_n_u8(2))));
 }
 
+NEON_INLINE void neon_classify2(uint8_t *cls, const uint8_t *px, int stride, int rows)
+{
+    uint8x16_t any = vld1q_u8(px), all = any;
+    for (int y = 1; y < rows; y++) {
+        px += stride;
+        uint8x16_t v = vld1q_u8(px);
+        any = vorrq_u8(any, v);
+        all = vandq_u8(all, v);
+    }
+    all = vmvnq_u8(all);
+    uint8x8_t v = vpmax_u8(vpmax_u8(vget_low_u8(any), vget_high_u8(any)),
+                           vpmax_u8(vget_low_u8(all), vget_high_u8(all)));
+    v = vpmax_u8(v, v);     // any of both cells, then not all of both
+    cls[0] = (vget_lane_u8(v, 0) ? 2 : 0) | (vget_lane_u8(v, 2) ? 1 : 0);
+    cls[1] = (vget_lane_u8(v, 1) ? 2 : 0) | (vget_lane_u8(v, 3) ? 1 : 0);
+}
+
 // Sums up 16 cells into coverage and clears them.
 NEON_INLINE void neon_resolve(uint8_t *restrict d, float *restrict acc, float32x4_t *sum)
 {
@@ -232,6 +249,19 @@ NEON_INLINE void neon_join(uint8_t *restrict any, uint8_t *restrict all, const u
     }
 }
 
+NEON_INLINE void neon_join_block(uint8_t *any, uint8_t *all, const uint8_t *px, int stride,
+                                 int rows)
+{
+    uint8x16_t o = vdupq_n_u8(0), n = vdupq_n_u8(255);
+    for (int k = 0; k < rows; k++, px += stride) {
+        uint8x16_t v = vld1q_u8(px);
+        o = vorrq_u8(o, v);
+        n = vandq_u8(n, v);
+    }
+    vst1q_u8(any, o);
+    vst1q_u8(all, n);
+}
+
 // Four pixels for each of s[0] to s[n - 1], n is a multiple of 8.
 NEON_INLINE void neon_quad(uint8_t *restrict d, const uint8_t *near, const uint8_t *far,
                            int near_part, int n)
@@ -270,6 +300,44 @@ NEON_INLINE void neon_twice(uint8_t *restrict d, const uint8_t *near, const uint
         was = now;
         now = next;
     }
+}
+
+// Of 16x16 pixels: 0 if all are 0, 1 if they are 255, 2 otherwise.
+NEON_INLINE uint8_t neon_block_class(const uint8_t *px, int stride)
+{
+    uint8x16_t o = vld1q_u8(px), n = o;
+    for (int y = 1; y < 16; y++) {
+        uint8x16_t v = vld1q_u8(px += stride);
+        o = vorrq_u8(o, v);
+        n = vandq_u8(n, v);
+        if (y % 4 == 3) {
+            uint8x8_t any = vorr_u8(vget_low_u8(o), vget_high_u8(o));
+            uint8x8_t all = vand_u8(vget_low_u8(n), vget_high_u8(n));
+            if (vget_lane_u64(vreinterpret_u64_u8(any), 0) &&
+                ~vget_lane_u64(vreinterpret_u64_u8(all), 0))
+                return 2;
+        }
+    }
+    return vgetq_lane_u8(o, 0) != 0;
+}
+
+// d = a * (b ^ flip), of n pixels as many as come in eights.
+NEON_INLINE int neon_mul(uint8_t *d, const uint8_t *a, const uint8_t *b, int n, uint8_t flip)
+{
+    const uint8x16_t f = vdupq_n_u8(flip);
+    const uint16x8_t up = vdupq_n_u16(255);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t x = vld1q_u8(a + i), y = veorq_u8(vld1q_u8(b + i), f);
+        uint8x8_t low = vaddhn_u16(vmull_u8(vget_low_u8(x), vget_low_u8(y)), up);
+        uint8x8_t high = vaddhn_u16(vmull_u8(vget_high_u8(x), vget_high_u8(y)), up);
+        vst1q_u8(d + i, vcombine_u8(low, high));
+    }
+    for (; i + 8 <= n; i += 8) {
+        uint8x8_t y = veor_u8(vld1_u8(b + i), vget_low_u8(f));
+        vst1_u8(d + i, vaddhn_u16(vmull_u8(vld1_u8(a + i), y), up));
+    }
+    return i;
 }
 
 #endif

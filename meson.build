@@ -61,16 +61,16 @@ link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 
 all_inc = [inc, include_directories('src')]
 neon = host_machine.cpu_family() == 'arm' ? ['-funsafe-math-optimizations'] : []
-kernels = static_library('kernels', 'src/path.c', 'src/raster.c', 'src/stamp.c',
+kernels = static_library('kernels', 'src/field.c', 'src/path.c', 'src/raster.c', 'src/stamp.c',
     include_directories: all_inc,
     dependencies: deps, c_args: flags + neon)
 
 betterass = library(name,
-    'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/letter.c', 'src/library.c', 'src/map.c', 'src/mask.c',
+    'src/crumb.c', 'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/letter.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/pool.c', 'src/program.c',
     'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/spare.c', 'src/sys.c',
     'src/tiles.c', sysfont,
-    'src/track.c',
+    'src/track.c', 'src/unpack.c',
     gpu_src,
     include_directories: all_inc,
     link_whole: kernels,

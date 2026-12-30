@@ -329,15 +329,20 @@ struct ba_rect ba_stamp_box(const struct ba_cast *casts, int n, struct ba_rect c
 }
 
 bool ba_stamp_draw(struct ba_bitmap *out, const struct ba_cast *casts, int n,
-                   struct ba_rect crop)
+                   struct ba_rect crop, bool map)
 {
     struct ba_rect at = ba_stamp_box(casts, n, crop);
-    if (!ba_bitmap_alloc(out, at.x0, at.y0, at.x1 - at.x0, at.y1 - at.y0))
+    int w = at.x1 - at.x0, h = at.y1 - at.y0;
+    // small ones are not worth cutting up
+    map = map && w >= 48 && h >= 48;
+    if (!(map ? ba_bitmap_alloc_map : ba_bitmap_alloc)(out, at.x0, at.y0, w, h))
         return false;
     if (!out->px)
         return true;
     memset(out->px, 0, (size_t) out->stride * out->h);
     for (int i = 0; i < n; i++)
         cast(out, &casts[i]);
+    if (map)
+        ba_bitmap_classify(out);
     return true;
 }

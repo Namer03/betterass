@@ -14,6 +14,9 @@
 #define BLUR_KEEP 0.5
 #define HALF_FROM 0.4     // variance from which they are drawn at half of the size
 #define QUAD_FROM 2.5     // variance from which shapes are drawn at a quarter of the size
+#define BLANK 1
+#define FULL 2
+#define EDGE 3
 #define SPILL 3
 #define EDGES 128
 #define MAX_PIECES 12
@@ -60,6 +63,11 @@ static bool alloc_bitmap(struct ba_bitmap *b, int x, int y, int w, int h, bool w
 bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
 {
     return alloc_bitmap(b, x, y, w, h, false);
+}
+
+bool ba_bitmap_alloc_map(struct ba_bitmap *b, int x, int y, int w, int h)
+{
+    return alloc_bitmap(b, x, y, w, h, true);
 }
 
 void ba_bitmap_free(struct ba_bitmap *b)
@@ -326,6 +334,143 @@ KERNEL("avx2", void, resolve_rows, (struct ba_bitmap *out, const struct band *b,
             hit[x >> 4] = 0;
         }
     }
+}
+
+INLINE uint8_t classify2(uint8_t *cls, const uint8_t *px, int stride, int rows)
+{
+#ifdef BA_NEON
+    neon_classify2(cls, px, stride, rows);
+#else
+    uint64_t v[2], any[2] = {0}, all[2] = {~UINT64_C(0), ~UINT64_C(0)};
+    for (int y = 0; y < rows; y++) {
+        memcpy(v, px + (size_t) y * stride, 16);
+        for (int i = 0; i < 2; i++) {
+            any[i] |= v[i];
+            all[i] &= v[i];
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        cls[i] = (all[i] != ~UINT64_C(0) ? BLANK : 0) | (any[i] ? FULL : 0);
+#endif
+    return cls[0] | cls[1];
+}
+
+// Working room for resolve_lean(): of two rows of cells, 16 pixels each, the levels of the
+// pixel rows and which of them have edges.
+struct lean {
+    uint8_t *cells;     // a row of blank ones above and below, one column on each side
+    int cols;           // from one row to the next
+    uint8_t *level[2], *busy[2], *around;
+    int blocks;
+};
+
+INLINE void write_flat(struct ba_bitmap *out, const struct lean *l, int r)
+{
+    const uint8_t *mid = l->cells + (size_t) r * l->cols, *up = mid - l->cols, *down = mid + l->cols;
+    const uint8_t *level = l->level[r & 1], *busy = l->busy[r & 1];
+    uint8_t *restrict o = l->around;
+    int blocks = l->blocks, cells = 2 * blocks, y = 8 * r, rows = out->h - y < 8 ? out->h - y : 8;
+    for (int c = 0; c < cells + 2; c++)
+        o[c] = up[c - 1] | mid[c - 1] | down[c - 1];
+    for (int i = 0, end; i < blocks; i = end) {
+        end = i + 1;
+        const uint8_t *a = o + 2 * i;
+        if (busy[i] || (a[0] | a[1] | a[2] | a[3]) != EDGE)
+            continue;
+        uint8_t *d = out->px + (size_t) y * out->stride + 16 * i;
+        for (int k = 0; k < rows; k++)
+            memset(d + (size_t) k * out->stride, level[k * blocks + i], 16);
+    }
+}
+
+// As resolve_rows(), and tells what each 8x8 pixels hold. The flat ones with only the same
+// around them are not written: the blur that follows looks at the pixels near edges only,
+// and memory is slow where shapes as large as the picture lie on each other by the dozen.
+KERNEL("avx2", void, resolve_lean,
+       (struct ba_bitmap *out, const struct band *b, int y, const struct lean *l),
+       (out, b, y, l))
+{
+    int blocks = l->blocks;
+    for (int top = 0; top < b->h; top += 8) {
+        int r = (y + top) / 8, rows = b->h - top < 8 ? b->h - top : 8;
+        uint8_t *level = l->level[r & 1], *busy = l->busy[r & 1];
+        uint8_t *cells = l->cells + (size_t) r * l->cols;
+        memset(busy, 0, blocks);
+        for (int k = 0; k < rows; k++) {
+            uint8_t *dst = out->px + (size_t) (y + top + k) * out->stride;
+            float *acc = b->acc + (size_t) (top + k) * b->stride;
+            uint8_t *hit = b->hit + (size_t) (top + k) * b->hit_stride;
+            vec4 sum = {0};
+            for (int i = 0; i < blocks; i++) {
+                if (!hit[i]) {
+                    int end = skip_blocks(hit, i, blocks);
+                    memset(level + k * blocks + i, coverage(sum)[0], end - i);
+                    i = end;
+                    if (i == blocks)
+                        break;
+                }
+                hit[i] = 0;
+                busy[i] |= 1 << k;
+                resolve_block(dst + 16 * i, acc + 16 * i, &sum);
+            }
+            for (int x = b->w; x < b->w + SPILL; x++) {
+                acc[x] = 0;
+                hit[x >> 4] = 0;
+            }
+        }
+        for (int i = 0; i < blocks; i++) {
+            uint8_t *d = out->px + (size_t) (y + top) * out->stride + 16 * i;
+            if (busy[i]) {
+                for (int k = 0; k < rows; k++)
+                    if (!(busy[i] >> k & 1))
+                        memset(d + (size_t) k * out->stride, level[k * blocks + i], 16);
+                classify2(cells + 2 * i, d, out->stride, rows);
+                continue;
+            }
+            uint8_t any = 0, all = 255;
+            for (int k = 0; k < rows; k++) {
+                any |= level[k * blocks + i];
+                all &= level[k * blocks + i];
+            }
+            cells[2 * i] = cells[2 * i + 1] = (all != 255 ? BLANK : 0) | (any ? FULL : 0);
+        }
+        // outside all is blank
+        for (int c = out->w / 8; c < 2 * blocks; c++)
+            cells[c] = 8 * c < out->w ? cells[c] | BLANK : BLANK;
+        for (int c = 0; c < 2 * blocks && rows < 8; c++)
+            cells[c] |= BLANK;
+        if (r)
+            write_flat(out, l, r - 1);
+        if (y + top + rows >= out->h)
+            write_flat(out, l, r);
+    }
+}
+
+// Too small ones are not worth it.
+static bool lean_room(struct ba_scratch *s, struct lean *l, const struct ba_bitmap *b)
+{
+    if (b->w < 96 || b->h < 48)
+        return false;
+    int rows = (b->h + 7) / 8;
+    l->blocks = (b->w + 15) / 16;
+    l->cols = align_up(2 * l->blocks + 2, 8) + 8;
+    size_t map = (size_t) l->cols * (rows + 2), need = map + 18 * (size_t) l->blocks + l->cols;
+    if (need > s->n_lean) {
+        ba_aligned_free(s->lean_mem);
+        s->lean_mem = alloc_aligned(need);
+        s->n_lean = s->lean_mem ? need : 0;
+        if (!s->lean_mem)
+            return false;
+    }
+    memset(s->lean_mem, BLANK, map);
+    l->cells = s->lean_mem + l->cols + 1;
+    uint8_t *at = s->lean_mem + map;
+    for (int i = 0; i < 2; i++, at += 9 * l->blocks) {
+        l->level[i] = at;
+        l->busy[i] = at + 8 * l->blocks;
+    }
+    l->around = at;
+    return true;
 }
 
 static bool band_room(struct ba_scratch *s, size_t acc, size_t hit)
@@ -659,7 +804,9 @@ void ba_path_bounds(const struct ba_path *p, float b[4])
     extent(p->y, p->n, &b[1], &b[3]);
 }
 
-bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
+enum lean_use { LEAN_NO, LEAN_CELLS, LEAN_MAP };
+
+static bool raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop, enum lean_use use)
 {
     float at[4];
     ba_path_bounds(&s->path, at);
@@ -667,14 +814,22 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
     int x1 = ceilf(lesser(at[2], crop.x1)), y1 = ceilf(lesser(at[3], crop.y1));
     if (x0 >= x1 || y0 >= y1)
         return ba_bitmap_alloc(b, 0, 0, 0, 0);
-    if (!ba_bitmap_alloc(b, x0, y0, x1 - x0, y1 - y0))
+    if (!alloc_bitmap(b, x0, y0, x1 - x0, y1 - y0, true))
         return false;
+    uint8_t *flat = b->flat;    // only ba_raster_clip() makes it
+    b->flat = NULL;
 
     struct band band = {.w = b->w, .stride = align_up(b->w + SPILL, 16)};
     band.hit_stride = band.stride / 16;
     int rows = BAND_CELLS / band.stride;
-    rows = rows < 16 ? 16 : rows;
+    rows = rows < 16 ? 16 : rows & ~7;
     rows = rows > b->h ? b->h : rows;
+    struct lean l = {0};
+    bool lean = use && lean_room(s, &l, b);
+    if (lean) {
+        b->cells = l.cells;
+        b->cell_cols = l.cols;
+    }
     if (!band_room(s, (size_t) rows * band.stride + 4, (size_t) rows * band.hit_stride)) {
         ba_bitmap_free(b);
         return false;
@@ -688,9 +843,32 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
         bool cut_off = at[0] < x0 || at[1] < y0 + y || at[2] > x1 ||
                        at[3] > y0 + y + band.h;
         add_path(&band, &s->path, x0, y0 + y, cut_off, box);
-        resolve_rows(b, &band, y);
+        if (lean)
+            resolve_lean(b, &band, y, &l);
+        else
+            resolve_rows(b, &band, y);
+    }
+    if (use != LEAN_MAP || !lean)
+        return true;
+    b->cells = NULL;
+    b->flat = flat;
+    b->hollow = true;
+    for (int r = 0; r < (b->h + 15) / 16; r++, flat += b->flat_cols) {
+        const uint8_t *a = l.cells + (size_t) 2 * r * l.cols, *d = 16 * r + 8 < b->h ? a + l.cols : a;
+        for (int c = 0; c < b->flat_cols; c++)
+            flat[c] = (a[2 * c] | a[2 * c + 1] | d[2 * c] | d[2 * c + 1]) - 1;
     }
     return true;
+}
+
+bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
+{
+    return raster(s, b, crop, LEAN_NO);
+}
+
+bool ba_raster_clip(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
+{
+    return raster(s, b, crop, LEAN_MAP);
 }
 
 struct overlap {
@@ -794,7 +972,6 @@ bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
     struct overlap o = {0};
     bool hit = a->px && clip->px && intersect(&o, a, clip, dx, dy);
     ba_bitmap_fill(a);
-    ba_bitmap_fill(clip);
     if (inverse) {
         if (!ba_bitmap_alloc(out, a->x, a->y, a->w, a->h))
             return false;
@@ -803,9 +980,30 @@ bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
     } else if (!ba_bitmap_alloc(out, o.x0, o.y0, hit ? o.x1 - o.x0 : 0, o.y1 - o.y0)) {
         return false;
     }
-    for (int y = o.y0; hit && y < o.y1; y++)
-        mul_row(pixel(out, o.x0, y), pixel(a, o.x0, y),
-                pixel(clip, o.x0 - dx, y - dy), o.x1 - o.x0, inverse ? 255 : 0);
+    // the clip is flat nearly everywhere, and may be hollow there
+    for (int y = o.y0, y1; hit && y < o.y1; y = y1) {
+        int cy = y - dy - clip->y, cx = -dx - clip->x;
+        y1 = y + 16 - cy % 16 < o.y1 && clip->flat ? y + 16 - cy % 16 : o.y1;
+        const uint8_t *map = clip->flat ? clip->flat + (size_t) (cy / 16) * clip->flat_cols : NULL;
+        for (int x = o.x0, x1; x < o.x1; x = x1) {
+            int c = (x + cx) / 16, cls = map ? map[c] : 2;
+            while (map && 16 * c - cx < o.x1 && map[c] == cls)
+                c++;
+            x1 = map && 16 * c - cx < o.x1 ? 16 * c - cx : o.x1;
+            bool all = cls == !inverse;
+            if (cls < 2 && all && inverse)
+                continue;               // already there
+            for (int k = y; k < y1; k++) {
+                if (cls == 2)
+                    mul_row(pixel(out, x, k), pixel(a, x, k), pixel(clip, x - dx, k - dy), x1 - x,
+                            inverse ? 255 : 0);
+                else if (all)
+                    memcpy(pixel(out, x, k), pixel(a, x, k), x1 - x);
+                else
+                    memset(pixel(out, x, k), 0, x1 - x);
+            }
+        }
+    }
     return true;
 }
 
@@ -1429,6 +1627,8 @@ struct ba_rect ba_soft_crop(struct ba_rect crop, const struct ba_soft *soft)
     };
 }
 
+static bool by_cells(const struct ba_soft *soft, bool small);
+
 bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop,
                     const struct ba_soft *soft)
 {
@@ -1437,7 +1637,7 @@ bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect cr
         scale_by(s->path.x, 1.0f / (1 << lx), s->path.n);
     if (ly)
         scale_by(s->path.y, 1.0f / (1 << ly), s->path.n);
-    return ba_raster(s, b, ba_soft_crop(crop, soft));
+    return raster(s, b, ba_soft_crop(crop, soft), s->lean && by_cells(soft, s->small) ? LEAN_CELLS : LEAN_NO);
 }
 
 /*
@@ -1448,9 +1648,6 @@ bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect cr
  */
 #define CELL 8
 #define CELL_TAPS 4
-#define BLANK 1
-#define FULL 2
-#define EDGE 3
 
 struct taps {
     uint8_t w[CELL_TAPS + 1];
@@ -1545,7 +1742,9 @@ INLINE void classify_row(uint8_t *restrict cls, const struct ba_bitmap *b, int r
         return;
     }
     int rows = b->h - y < CELL ? b->h - y : CELL;
-    for (int c = 0; c < used; c += 8)
+    if (b->cells)
+        memcpy(cls, b->cells + (size_t) row * b->cell_cols, used);
+    for (int c = 0; c < used && !b->cells; c += 8)
         classify8(cls + c, b->px + (size_t) y * b->stride + c * CELL, b->stride, rows);
     if (b->w % CELL)
         cls[used - 1] |= BLANK;
@@ -1659,6 +1858,9 @@ KERNEL("avx2", void, blur_rows, (const struct cells *s, uint8_t *mem, int size),
             int x0 = c * CELL, n = (end - c) * CELL;
             int over = x0 + align_up(n, 16) > out->stride ? CELL : 0;
             filter_cells(s, x0 - over, n + over, y0, y1);
+            if (over && s->in->cells)   // that cell was flat, and not written in the input
+                fill_cells(d + (c - 1) * CELL, out->stride, y1 - y0, CELL,
+                           act[c - 1] == FULL ? 255 : 0);
         }
     }
 }
@@ -1788,7 +1990,7 @@ INLINE void twice_run(uint8_t *restrict d, const uint8_t *near, const uint8_t *f
 // A row near edges: n pixels from x0 on, made four times as wide and high.
 INLINE void quad_line(uint8_t *restrict d, int stride, const uint8_t *up, const uint8_t *at,
                       const uint8_t *down, uint8_t *any, uint8_t *all, uint8_t *cls,
-                      uint8_t *restrict map, int x0, int n, bool draw)
+                      uint8_t *restrict map, int x0, int n)
 {
     join_rows(any + x0 - 1, all + x0 - 1, up + x0 - 1, at + x0 - 1, down + x0 - 1, n + 2);
     int first = x0 / 4, groups = n / 4;
@@ -1796,7 +1998,7 @@ INLINE void quad_line(uint8_t *restrict d, int stride, const uint8_t *up, const 
         groups16(cls + c, any + x0 + 4 * c, all + x0 + 4 * c);
     for (int c = 0; c < groups; c++)
         map[first + c] |= cls[c];
-    for (int c = 0, end; c < groups && draw; c = end) {
+    for (int c = 0, end; c < groups; c = end) {
         for (end = c + 1; end < groups && cls[end] == cls[c];)
             end++;
         int x = x0 + 4 * c, len = 4 * (end - c);
@@ -1814,6 +2016,52 @@ INLINE void quad_line(uint8_t *restrict d, int stride, const uint8_t *up, const 
     }
 }
 
+// What six rows hold together: from a to b, of all pixels and of any.
+INLINE void join_block(uint8_t *restrict any, uint8_t *restrict all, const struct ba_bitmap *in,
+                       int y, int a, int b)
+{
+    int from = y > 0 ? y : 0, to = y + 6 < in->h ? y + 6 : in->h;
+    bool whole = to - from == 6;
+    const uint8_t *px = in->px + (size_t) from * in->stride;
+    for (int i = a; i < b; i += 16) {
+#ifdef BA_NEON
+        neon_join_block(any + i, all + i, px + i, in->stride, to - from);
+        if (!whole)
+            vst1q_u8(all + i, vdupq_n_u8(0));
+#else
+        uint64_t v[2], o[2] = {0}, n[2] = {~UINT64_C(0), ~UINT64_C(0)};
+        for (int k = 0; k < to - from; k++) {
+            memcpy(v, px + (size_t) k * in->stride + i, 16);
+            o[0] |= v[0], o[1] |= v[1];
+            n[0] &= v[0], n[1] &= v[1];
+        }
+        if (!whole)
+            n[0] = n[1] = 0;
+        memcpy(any + i, o, 16);
+        memcpy(all + i, n, 16);
+#endif
+    }
+}
+
+// The classes of a row of blocks near edges, of what is four times as large as `in` with a
+// blank pixel around. n pixels from x0 on; y0 is the first of its four rows.
+INLINE void map_blocks(uint8_t *restrict map, const struct ba_bitmap *in, uint8_t *any,
+                       uint8_t *all, uint8_t *cls, int x0, int n, int y0)
+{
+    int a = x0 > 2 ? (x0 - 2) & ~15 : 0, b = x0 + n + 1 < in->w ? x0 + n + 1 : in->w;
+    b = b > a ? b : a;
+    join_block(any, all, in, y0 - 2, a, b);
+    for (int i = 0; i < 2; i++) {
+        uint8_t *v = i ? all : any;
+        v[-1] = v[-2] = 0;
+        memset(v + b, 0, x0 + n + 1 > b ? x0 + n + 1 - b : 0);
+    }
+    int groups = n / 4;
+    for (int c = 0; c < groups; c += 16)
+        groups16(cls + c, any + x0 - 1 + 4 * c, all + x0 - 1 + 4 * c);
+    memcpy(map + x0 / 4, cls, groups);
+}
+
 enum { FLAT_GAP = 2 };      // shorter runs of flat blocks are always written
 
 struct cell_run {
@@ -1823,8 +2071,9 @@ struct cell_run {
 // Two or four times the size with a blank pixel of `in` around, straight lines between
 // the pixels. mem: 6 lines of `size` bytes, then 3 of `cells` for classes and the runs
 // of a row of cells. Or only the map of it.
+// want: only the cells with such blocks, in the layout of the map; the map is of no use then.
 INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem,
-                      int size, int cells, bool draw)
+                      int size, int cells, bool draw, const uint8_t *want)
 {
     int w = in->w + 2, h = in->h + 2, cols = (w + CELL - 1) / CELL;
     memset(mem, 0, 3 * (size_t) size);
@@ -1845,6 +2094,14 @@ INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big,
         uint8_t *restrict map = big->flat + (size_t) (y0 * by / 16) * n;
         int per = 16 / by, wide = CELL * by / 16;     // pixels per block, blocks per cell
         int map_rows = (rows + per - 1) / per, runs = 0;
+        for (int c = 0; c < cols && want; c++) {
+            const uint8_t *row = want + (map - big->flat);
+            int any_of = 0;
+            for (int k = 0; k < map_rows; k++, row += n)
+                for (int i = wide * c; i < wide * (c + 1) && i < n; i++)
+                    any_of |= row[i];
+            act[c] = any_of ? act[c] : 0;
+        }
         memset(map, 0, (size_t) map_rows * n);
         for (int c = 0, end; c < cols; c = end) {
             end = cells_end(act, c, cols);
@@ -1856,12 +2113,19 @@ INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big,
             int to = wide * end < n ? wide * end : n;
             for (int k = 0; k < map_rows; k++)
                 memset(map + k * n + wide * c, act[c], to - wide * c);
-            if (!draw || act[c] == EDGE || (big->hollow && wide * (end - c) > FLAT_GAP))
+            if (!draw || !act[c] || act[c] == EDGE || (big->hollow && wide * (end - c) > FLAT_GAP))
                 continue;
             fill_cells(d + by * CELL * c, big->stride, by * rows, by * CELL * (end - c),
                        act[c] == FULL ? 255 : 0);
         }
-        for (int y = y0; y < y0 + rows && (draw || by == 4); y++, d += by * (size_t) big->stride) {
+        for (int k = 0; k < map_rows && !draw && by == 4; k++) {
+            for (int i = 0; i < runs; i++) {
+                int x = run[i].x, len = run[i].n;
+                map_blocks(map + k * n, in, any + 16, all + 16, cls, x,
+                           ((x + len < w ? len : w - x) + 3) & ~3, y0 + 4 * k);
+            }
+        }
+        for (int y = y0; y < y0 + rows && draw; y++, d += by * (size_t) big->stride) {
             swap = up;
             up = at;
             at = down;
@@ -1874,7 +2138,7 @@ INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big,
                 int x = run[i].x, len = run[i].n;
                 if (by == 4) {
                     quad_line(d, big->stride, up, at, down, any, all, cls, map + (y - y0) / per * n,
-                              x, ((x + len < w ? len : w - x) + 3) & ~3, draw);
+                              x, ((x + len < w ? len : w - x) + 3) & ~3);
                     continue;
                 }
                 twice_run(d + 2 * x, at + x, up + x, len);
@@ -1887,31 +2151,33 @@ INLINE void grow_rows(int by, const struct ba_bitmap *in, struct ba_bitmap *big,
 }
 
 KERNEL("avx2", void, quad_rows,
-       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
-       (in, big, mem, size, cells))
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells,
+        const uint8_t *want),
+       (in, big, mem, size, cells, want))
 {
-    grow_rows(4, in, big, mem, size, cells, true);
+    grow_rows(4, in, big, mem, size, cells, true, want);
 }
 
 KERNEL("avx2", void, quad_map,
        (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
        (in, big, mem, size, cells))
 {
-    grow_rows(4, in, big, mem, size, cells, false);
+    grow_rows(4, in, big, mem, size, cells, false, NULL);
 }
 
 KERNEL("avx2", void, twice_rows,
-       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
-       (in, big, mem, size, cells))
+       (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells,
+        const uint8_t *want),
+       (in, big, mem, size, cells, want))
 {
-    grow_rows(2, in, big, mem, size, cells, true);
+    grow_rows(2, in, big, mem, size, cells, true, want);
 }
 
 KERNEL("avx2", void, twice_map,
        (const struct ba_bitmap *in, struct ba_bitmap *big, uint8_t *mem, int size, int cells),
        (in, big, mem, size, cells))
 {
-    grow_rows(2, in, big, mem, size, cells, false);
+    grow_rows(2, in, big, mem, size, cells, false, NULL);
 }
 
 static void *cell_room(struct ba_scratch *s, size_t need)
@@ -1975,7 +2241,7 @@ static bool grow_up(struct ba_scratch *s, struct ba_bitmap *b, int by, bool smal
         *b = big;
         return true;
     }
-    (by == 4 ? quad_rows : twice_rows)(b, &big, s->cells, size, cells);
+    (by == 4 ? quad_rows : twice_rows)(b, &big, s->cells, size, cells, NULL);
     ba_bitmap_free(b);
     *b = big;
     return true;
@@ -1984,7 +2250,18 @@ static bool grow_up(struct ba_scratch *s, struct ba_bitmap *b, int by, bool smal
 static bool enlarge(struct ba_bitmap *b)
 {
     struct ba_scratch s = {0};
-    int by = b->by;
+    int by = b->by, per = 16 / by, w = b->w / by - 2, h = b->h / by - 2;
+    // resolve_lean() left some out
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = b->flat + (size_t) ((y + 1) / per) * b->flat_cols;
+        for (int c = 0; c < b->flat_cols; c++) {
+            int x0 = c * per - 1, x1 = x0 + per;
+            x0 = x0 > 0 ? x0 : 0;
+            x1 = x1 < w ? x1 : w;
+            if (row[c] < 2 && x0 < x1)
+                memset(b->px + (size_t) y * b->stride + x0, row[c] ? 255 : 0, x1 - x0);
+        }
+    }
     struct ba_bitmap in = {
         .px = b->px, .x = b->x / by + 1, .y = b->y / by + 1, .w = b->w / by - 2, .h = b->h / by - 2,
         .stride = b->stride, .room = b->room,
@@ -1995,6 +2272,248 @@ static bool enlarge(struct ba_bitmap *b)
     *b = in;
     ba_aligned_free(s.cells);
     return true;
+}
+
+static uint8_t block_class(const uint8_t *p, int stride, int w, int h)
+{
+#ifdef BA_NEON
+    if (w == 16 && h == 16)
+        return neon_block_class(p, stride);
+#endif
+    uint64_t any = 0, all = ~UINT64_C(0), v;
+    for (int y = 0; y < h; y++, p += stride) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            memcpy(&v, p + x, 8);
+            any |= v;
+            all &= v;
+        }
+        for (; x < w; x++) {
+            any |= p[x];
+            all &= p[x] | ~UINT64_C(0xff);
+        }
+        if (any && ~all)
+            return 2;
+    }
+    return any != 0;
+}
+
+void ba_bitmap_classify(struct ba_bitmap *b)
+{
+    for (int y = 0; y < b->h && b->flat; y += 16) {
+        uint8_t *map = b->flat + (size_t) (y / 16) * b->flat_cols;
+        const uint8_t *px = b->px + (size_t) y * b->stride;
+        for (int x = 0; x < b->w; x += 16)
+            map[x / 16] = block_class(px + x, b->stride, b->w - x < 16 ? b->w - x : 16,
+                                      b->h - y < 16 ? b->h - y : 16);
+    }
+}
+
+// 0 if the clip hides all of these pixels, 1 if none, 2 otherwise.
+static int clip_class(const struct ba_bitmap *clip, int x0, int y0, int x1, int y1, bool inverse)
+{
+    int a = x0 > 0 ? x0 : 0, b = y0 > 0 ? y0 : 0;
+    int c = x1 < clip->w ? x1 : clip->w, d = y1 < clip->h ? y1 : clip->h;
+    if (!clip->px || a >= c || b >= d)
+        return inverse;
+    if (!clip->flat)
+        return 2;
+    bool cut = x0 < 0 || y0 < 0 || x1 > clip->w || y1 > clip->h;
+    int cls = cut ? 0 : clip->flat[(size_t) (b / 16) * clip->flat_cols + a / 16];
+    for (int y = b / 16; y <= (d - 1) / 16; y++) {
+        for (int x = a / 16; x <= (c - 1) / 16; x++) {
+            if (clip->flat[(size_t) y * clip->flat_cols + x] != cls)
+                return 2;
+        }
+    }
+    return cls < 2 && inverse ? !cls : cls;
+}
+
+// d may be a.
+KERNEL("avx2", void, mul_to,
+       (uint8_t *d, const uint8_t *a, const uint8_t *b, int n, uint8_t flip), (d, a, b, n, flip))
+{
+    int i = 0;
+#ifdef BA_NEON
+    i = neon_mul(d, a, b, n, flip);
+#endif
+    for (; i < n; i++)
+        d[i] = (uint16_t) (a[i] * (uint8_t) (b[i] ^ flip) + 255) >> 8;
+}
+
+// Writes the flat ones that were left out around the blocks of `want`: they are read there.
+static void fill_near(const struct ba_bitmap *a, const uint8_t *want)
+{
+    int per = 16 / a->by, w = a->w / a->by - 2, h = a->h / a->by - 2;
+    int cols = a->flat_cols, rows = (a->h + 15) / 16;
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            uint8_t cls = a->flat[(size_t) r * cols + c];
+            bool near = false;
+            for (int k = r - 1; k <= r + 1 && cls < 2; k++)
+                for (int i = c - 1; i <= c + 1; i++)
+                    near |= k >= 0 && k < rows && i >= 0 && i < cols && want[(size_t) k * cols + i];
+            if (!near)
+                continue;
+            int x0 = c * per - 1, x1 = x0 + per < w ? x0 + per : w, y0 = r * per - 1;
+            int y1 = y0 + per < h ? y0 + per : h;
+            x0 = x0 > 0 ? x0 : 0;
+            for (int y = y0 > 0 ? y0 : 0; y < y1 && x0 < x1; y++)
+                memset(a->px + (size_t) y * a->stride + x0, cls ? 255 : 0, x1 - x0);
+        }
+    }
+}
+
+bool ba_bitmap_split(struct ba_scratch *s, struct ba_bitmap *soft, struct ba_bitmap *cut,
+                         const struct ba_bitmap *a, const struct ba_bitmap *clip, int dx, int dy,
+                         bool inverse)
+{
+    int by = a->by, per = by ? 16 / by : 0, cols = a->flat_cols, rows = (a->h + 15) / 16;
+    int cx = a->x - dx - clip->x, cy = a->y - dy - clip->y, n_soft = 0, n_cut = 0;
+    size_t blocks = (size_t) cols * rows, map_room;
+    *soft = *cut = (struct ba_bitmap) {.x = a->x, .y = a->y};
+    uint8_t *map = ba_spare_get(blocks, &map_room);
+    if (!map)
+        return false;
+    // 3: in the other one. Never between two blocks that are drawn as one run.
+    for (int r = 0; r < rows; r++) {
+        int y1 = 16 * r + 16 < a->h ? 16 * r + 16 : a->h;
+        for (int c = 0; c < cols; c++) {
+            size_t i = (size_t) r * cols + c;
+            map[i] = a->flat ? a->flat[i] : 2;
+            if (!map[i])
+                continue;
+            int x1 = 16 * c + 16 < a->w ? 16 * c + 16 : a->w;
+            int cls = clip_class(clip, cx + 16 * c, cy + 16 * r, cx + x1, cy + y1, inverse);
+            if (cls && !a->flat)
+                map[i] = block_class(a->px + (size_t) 16 * r * a->stride + 16 * c, a->stride,
+                                     x1 - 16 * c, y1 - 16 * r);
+            if (!map[i])
+                continue;
+            map[i] = cls == 1 ? map[i] : cls ? 4 : 3;
+            n_soft += cls == 1;
+            n_cut += cls == 2;
+        }
+    }
+    bool ok = true;
+    if (n_cut && !by) {
+        ok = alloc_bitmap(cut, a->x, a->y, a->w, a->h, true);
+        for (int r = 0; r < rows && ok; r++) {
+            for (int c = 0; c < cols; c++) {
+                size_t i = (size_t) r * cols + c;
+                cut->flat[i] = map[i] == 4 ? 2 : 3;
+                if (map[i] != 4)
+                    continue;
+                map[i] = 3;
+                int n = 16 * c + 16 < a->w ? 16 : a->w - 16 * c;
+                // read below, and may not be written
+                for (int y = 16 * r; y < 16 * r + 16 && y < a->h && a->hollow && a->flat[i] == 1; y++)
+                    memset(a->px + (size_t) y * a->stride + 16 * c, 255, n);
+            }
+        }
+    } else if (n_cut) {
+        int w = a->w / by - 2, h = a->h / by - 2;
+        int size = align_up(w + 2, 64) + 64, cells = align_up(cells_of(w + 2), 8) + 9;
+        ok = alloc_bitmap(cut, a->x, a->y, a->w, a->h, true) &&
+             cell_room(s, 6 * (size_t) size + align_up(3 * cells, 16) +
+                          cells * sizeof(struct cell_run) + blocks);
+        if (ok) {
+            uint8_t *want = s->cells + 6 * (size_t) size + align_up(3 * cells, 16) +
+                            cells * sizeof(struct cell_run);
+            for (size_t i = 0; i < blocks; i++)
+                want[i] = map[i] == 4;
+            fill_near(a, want);
+            struct ba_bitmap in = {.px = a->px, .w = w, .h = h, .stride = a->stride};
+            (by == 4 ? quad_rows : twice_rows)(&in, cut, s->cells, size, cells, want);
+            for (size_t i = 0; i < blocks; i++) {
+                cut->flat[i] = want[i] ? 2 : 3;
+                map[i] = want[i] ? 3 : map[i];
+            }
+        }
+    }
+    for (int r = 0; r < rows && ok && n_cut; r++) {
+        for (int c = 0, end; c < cols; c = end) {
+            const uint8_t *row = cut->flat + (size_t) r * cols;
+            for (end = c + 1; end < cols && row[end] == row[c];)
+                end++;
+            if (row[c] != 2)
+                continue;
+            int x0 = 16 * c, x1 = 16 * end < a->w ? 16 * end : a->w;
+            for (int y = 16 * r; y < 16 * r + 16 && y < a->h; y++) {
+                uint8_t *d = cut->px + (size_t) y * cut->stride;
+                const uint8_t *from_a = by ? d : a->px + (size_t) y * a->stride;
+                int k = y + cy, from = x0, to = x1;
+                if (!clip->px || k < 0 || k >= clip->h) {
+                    from = to = x1;
+                } else {
+                    from = from > -cx ? from : -cx;
+                    from = from < x1 ? from : x1;
+                    to = to < clip->w - cx ? to : clip->w - cx;
+                    to = to > from ? to : from;
+                }
+                if (!inverse) {
+                    memset(d + x0, 0, from - x0);
+                    memset(d + to, 0, x1 - to);
+                } else if (!by) {
+                    memcpy(d + x0, from_a + x0, from - x0);
+                    memcpy(d + to, from_a + to, x1 - to);
+                }
+                const uint8_t *flat = clip->flat ? clip->flat + (size_t) (k / 16) * clip->flat_cols
+                                                 : NULL;
+                for (int x = from, e; x < to; x = e) {
+                    int cls = flat ? flat[(x + cx) / 16] : 2;
+                    e = (x + cx) / 16 + 1;
+                    while (flat && 16 * e - cx < to && flat[e] == cls)
+                        e++;
+                    e = flat && 16 * e - cx < to ? 16 * e - cx : to;
+                    if (cls == 2)
+                        mul_to(d + x, from_a + x, clip->px + (size_t) k * clip->stride + x + cx,
+                               e - x, inverse ? 255 : 0);
+                    else if (cls == inverse)
+                        memset(d + x, 0, e - x);
+                    else if (!by)
+                        memcpy(d + x, from_a + x, e - x);
+                }
+            }
+        }
+    }
+    if (ok && n_soft) {
+        *soft = *a;
+        soft->flat = map;
+        soft->flat_room = map_room;
+        soft->serial = next_serial();
+        soft->cells = NULL;
+        int h = by ? a->h / by - 2 : 0;
+        if (by)
+            soft->px = ba_spare_get((size_t) a->stride * h, &soft->room);
+        for (int r = 0, y = 0; r < rows && soft->px && by; r++) {
+            if (!memchr(map + (size_t) r * cols, 2, cols))
+                continue;
+            // with the pixels around, see ass_nv_image_small_copy()
+            int from = r * per - 2, to = r * per + per < h ? r * per + per : h;
+            y = y > from ? y : from;
+            if (y < to)
+                memcpy(soft->px + (size_t) y * a->stride, a->px + (size_t) y * a->stride,
+                       (size_t) a->stride * (to - y));
+            y = to;
+        }
+        ok = soft->px;
+        map = NULL;
+    }
+    ba_spare_put(map, map ? map_room : 0);
+    if (!ok)
+        ba_split_free(soft, cut);
+    return ok;
+}
+
+void ba_split_free(struct ba_bitmap *soft, struct ba_bitmap *cut)
+{
+    if (!soft->by) {
+        ba_spare_put(soft->flat, soft->flat_room);
+        *soft = (struct ba_bitmap) {0};
+    }
+    ba_bitmap_free(soft);
+    ba_bitmap_free(cut);
 }
 
 static bool blur_cells(struct ba_scratch *s, struct ba_bitmap *b, double var_x, double var_y,
@@ -2049,6 +2568,19 @@ static bool blur_cells(struct ba_scratch *s, struct ba_bitmap *b, double var_x, 
     *b = out;
     *done = true;
     return true;
+}
+
+// Whether ba_bitmap_blur() reads only what is near edges.
+static bool by_cells(const struct ba_soft *soft, bool small)
+{
+    struct taps k;
+    bool plain = soft->var_x < 1e-3 && soft->var_y < 1e-3;
+    if (!soft->on || soft->level_x != soft->level_y || soft->passes)
+        return false;
+    // quad_line() also reads a bit of what is flat
+    if (plain && soft->quad && !small)
+        return false;
+    return plain ? soft->quad || soft->level_x : make_taps(&k, soft->var_x) && make_taps(&k, soft->var_y);
 }
 
 bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, const struct ba_soft *soft)
@@ -2107,6 +2639,7 @@ void ba_scratch_free(struct ba_scratch *s)
     free(s->blank);
     ba_aligned_free(s->ring);
     ba_aligned_free(s->cells);
+    ba_aligned_free(s->lean_mem);
     free(s->pts);
     free(s->bounds);
 }

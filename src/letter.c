@@ -242,7 +242,7 @@ bool ba_cast_letters(struct ba_bitmap *out, const struct ba_draw *d, bool border
     struct ba_cast casts[BA_MOST_CASTS];
     struct ba_sketch *from[BA_MOST_CASTS];
     int n = place_letters(casts, from, d, border);
-    return !n || ba_stamp_draw(out, casts, n, d->crop);
+    return !n || ba_stamp_draw(out, casts, n, d->crop, true);
 }
 
 void ba_letter_drop(void *v)

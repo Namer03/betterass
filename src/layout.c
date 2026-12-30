@@ -8,14 +8,15 @@
 #include <linebreak.h>
 #endif
 
+#include "crumb.h"
 #include "num.h"
 #include "render.h"
 
 #define STROKE_UNIT 16
 #define MIN_Z (1.0 / 16)
 #define BRIEF_EVENT 100
-#define THIN_BORDER 4      // thicker ones have round corners of many points
 #define BORDER_STEPS 12
+#define FAINT 0xf0         // transparency from which at most 6% is seen
 #define CROP_GRID 64
 #define WORTH_CROP 0.75
 #define SIGMA_STEPS 4
@@ -322,7 +323,7 @@ static void shape_run(struct ba_desk *desk, struct shaped *out, const struct sha
     unsigned n;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(desk->hb, &n);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(desk->hb, NULL);
-    out->v = malloc(n * sizeof(*out->v));
+    out->v = ba_crumb_get(n * sizeof(*out->v));
     out->n = out->v ? n : 0;
     for (int i = 0; i < out->n; i++) {
         out->v[i] = (struct shaped_glyph) {
@@ -429,6 +430,7 @@ static bool shape_cells(struct layout *t)
                                             &s->o, &s->advance);
                 pthread_mutex_unlock(&key.sized->face->lock);
                 s->box = ba_outline_cbox(&s->o);
+                s->way = s->valid ? ba_outline_way(&s->o) : 0;
                 ba_map_publish(&r->shapes, s);
             }
             root->adv_x += out->ax;
@@ -442,15 +444,29 @@ struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int le
 {
     ASS_Renderer *r = desk->r;
     desk->key.n = 0;
-    if (!ba_vec_reserve(&desk->key, len + 4, 1))
-        return NULL;
-    uint32_t kind = 2;
-    memcpy(desk->key.v, &kind, 4);
-    memcpy(desk->key.v + 4, text, len);
+    // a long text is not copied: 128 bits tell it from others as well
+    struct {
+        uint32_t kind, len;
+        uint64_t hash[2];
+    } brief = {3, len, {0}};
     bool fresh;
-    struct ba_shape *s = ba_map_get(&r->shapes, desk->key.v, len + 4, r->frame, &fresh);
+    struct ba_shape *s;
+    if (len >= LONG_TEXT) {
+        brief.hash[0] = ba_hash(text, len);
+        brief.hash[1] = ba_hash_other(text, len);
+        s = ba_map_get(&r->shapes, &brief, sizeof(brief), r->frame, &fresh);
+    } else {
+        if (!ba_vec_reserve(&desk->key, len + 4, 1))
+            return NULL;
+        uint32_t kind = 2;
+        memcpy(desk->key.v, &kind, 4);
+        memcpy(desk->key.v + 4, text, len);
+        s = ba_map_get(&r->shapes, desk->key.v, len + 4, r->frame, &fresh);
+    }
     if (!fresh)
         return s;
+    if (len >= LONG_TEXT)
+        ba_map_brief(s);
     struct ba_rect box;
     s->id = ba_new_id(r);
     s->valid = ba_outline_from_drawing(&s->o, &box, text, len);
@@ -461,7 +477,7 @@ struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int le
     return s;
 }
 
-#define CLIP_DETAIL 0.5    // within an eighth of a pixel, as edges need no more
+#define CLIP_DETAIL 0.125  // of a pixel: how far the edge of a clip may be off
 
 static double drawing_unit(int scale)
 {
@@ -1149,21 +1165,61 @@ static bool moving(const struct ba_eval *s)
            (s->until <= s->now + 1 || s->event->Duration <= BRIEF_EVENT);
 }
 
-static double round_border(double v)
+static double even_border(double v)
 {
     return v > 0 ? ba_notch_value(ba_notch(v, BORDER_STEPS, 0.5), BORDER_STEPS) : 0;
 }
 
 static double finest_sigma(const struct ba_filter *f);
 
+#define ROUND_STEPS 16.0
+#define HALF_SEEN 0x80    // transparency from which a border may come from a map of distances
+#define MOST_ROUND 80
+
+// A glow is often made of dozens of borders to see through that grow or shrink. All of a
+// letter's come from one map of distances, if they are round and stay so: how many pixels
+// this one is wide, or 0 if it has to be drawn.
+static double round_border(const struct layout *t, const struct ba_look *l, const struct ba_cell *c,
+                           const struct ba_filter *f, const struct ba_shape *shape,
+                           double m[3][3], double grow[2])
+{
+    ASS_Renderer *r = t->r;
+    double px = t->s->border_x * l->border_x, py = t->s->border_y * l->border_y;
+    if ((l->c[2] & 0xff) < HALF_SEEN || !(px > 0 && py > 0) || f->be > 1 || f->blur_x || f->blur_y ||
+        (f->flags & (MASK_SHADOW | MASK_BOX)) || r->want_scene)
+        return 0;
+    double bx = 64 * px / c->sx / r->par, by = 64 * py / c->sy;
+    double w = (double) shape->box.x1 - shape->box.x0, h = (double) shape->box.y1 - shape->box.y0;
+    if (fabs(m[2][0]) * (w + bx) + fabs(m[2][1]) * (h + by) > 1e-4)
+        return 0;
+    double ux = m[0][0] * bx, uy = m[1][0] * bx, vx = m[0][1] * by, vy = m[1][1] * by;
+    double u = sqrt(ux * ux + uy * uy), v = sqrt(vx * vx + vy * vy), wide = (u + v) / 2;
+    if (!(wide > 0.25 && wide < MOST_ROUND) || fabs(u - v) > 0.01 * wide ||
+        fabs(ux * vx + uy * vy) > 0.01 * wide * wide ||
+        (fabs(m[0][0]) + fabs(m[1][0])) * w > 4 * MOST_ROUND ||
+        (fabs(m[0][1]) + fabs(m[1][1])) * h > 4 * MOST_ROUND)
+        return 0;
+    grow[0] = bx;
+    grow[1] = by;
+    double steps = (l->c[2] & 0xff) < FAINT ? ROUND_STEPS : ROUND_STEPS / 4;
+    return greater(rint(wide * steps), 1) / steps;
+}
+
 static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_look *l,
                                      const struct ba_cell *c, struct ba_shape *shape,
-                                     double m[3][3], double sigma, double grow[2], int ord[2])
+                                     double m[3][3], double grow[2], int ord[2])
 {
     ASS_Renderer *r = t->r;
     struct ba_desk *desk = t->desk;
-    double bx = 64 * t->s->border_x * l->border_x / c->sx / r->par;
-    double by = 64 * t->s->border_y * l->border_y / c->sy;
+    double px = t->s->border_x * l->border_x, py = t->s->border_y * l->border_y;
+    // A glow is often made of dozens of nearly invisible borders that grow or shrink. In
+    // whole pixels each is found again in the next frames, and nobody sees the difference.
+    if ((l->c[2] & 0xff) >= FAINT) {
+        px = px > 0 ? greater(rint(px), 1) : px;
+        py = py > 0 ? greater(rint(py), 1) : py;
+    }
+    double bx = 64 * px / c->sx / r->par;
+    double by = 64 * py / c->sy;
     grow[0] = bx;
     grow[1] = by;
     double dx = ((double) shape->box.x1 - shape->box.x0) / 2 + bx + 64;
@@ -1177,14 +1233,14 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
     bx = ldexp(bx, ord[0]);
     by = ldexp(by, ord[1]);
     if (moving(t->s)) {
-        bx = round_border(bx);
-        by = round_border(by);
+        bx = even_border(bx);
+        by = even_border(by);
     }
     if (!(bx < BA_COORD_MAX && by < BA_COORD_MAX))
         return NULL;
     struct stroke_key key = {shape->id, ord[0], ord[1],
                              ba_lrint(bx / STROKE_UNIT), ba_lrint(by / STROKE_UNIT),
-                             sigma < 1 ? 16 : sigma < 3 ? 32 : 64};
+                             64};
     if (!key.bx && !key.by)
         return NULL;
     bool fresh;
@@ -1192,9 +1248,11 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
     if (fresh) {
         s->id = ba_new_id(r);
         s->src = shape;
-        s->brief = t->s->until <= t->s->now + 1 ||
-                   (t->s->event->Duration <= BRIEF_EVENT &&
-                    l->border_x * t->s->border_x <= THIN_BORDER);
+        if (shape->o.n_pts >= LONG_LINE)
+            ba_map_brief(s);
+        // Also thick ones: what the proof in stroke_job() saves later is less than it takes
+        // when the size is another one in the next frame.
+        s->brief = t->s->until <= t->s->now + 1 || t->s->event->Duration <= BRIEF_EVENT;
         s->tol = key.tol;
         s->sx = ldexp(1, ord[0]);
         s->sy = ldexp(1, ord[1]);
@@ -1281,6 +1339,8 @@ static double pixel_scale(double m[3][3], struct ba_rect box, double sigma)
     return s / greater(z, MIN_Z) / (1 + sigma);
 }
 
+#define KEPT_LETTERS 200    // pixels
+
 struct drawer {
     struct layout *t;
     struct ba_sprite *sp;
@@ -1291,6 +1351,7 @@ struct drawer {
     struct ba_dvec nudge, drift;
     double steps, steps_x, steps_y, rim_steps;
     int want;
+    bool text;
     double left;
     int32_t timing;
 };
@@ -1364,9 +1425,9 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         cover(&d->box, it.edge, 0, 0, 64, 64);
     } else if (flags & MASK_BORDER) {
         int ord[2];
-        it.stroke = find_stroke(t, l, c, shape, it.fill,
-                                finest_sigma(&d->cur->filter), grow, ord);
-        uint32_t id = it.stroke ? it.stroke->id : 0;
+        it.round = round_border(t, l, c, &d->cur->filter, shape, it.fill, grow);
+        it.stroke = it.round ? NULL : find_stroke(t, l, c, shape, it.fill, grow, ord);
+        uint32_t id = it.stroke ? it.stroke->id : it.round ? 1u << 31 | (uint32_t) (it.round * ROUND_STEPS) : 0;
         double rim[3][3];
         memcpy(rim, it.fill, sizeof(rim));
         slide(rim, d->drift.x, d->drift.y);
@@ -1440,6 +1501,34 @@ static double finest_sigma(const struct ba_filter *f)
     return blur_sigma(f->blur_x < f->blur_y ? f->blur_x : f->blur_y);
 }
 
+static struct ba_glow *find_glow(struct ba_desk *desk, const struct ba_item *it, const struct ba_draw *w)
+{
+    ASS_Renderer *r = desk->r;
+    double m[3][3];
+    memcpy(m, it->fill, sizeof(m));
+    slide(m, -w->x, -w->y);
+    desk->rim_key.n = 0;
+    key_int(&desk->rim_key, it->shape->id);
+    key_corners(&desk->rim_key, m, it->shape->box, 0, 0, 8);
+    bool fresh;
+    struct ba_glow *g = ba_map_get(&r->glows, desk->rim_key.v, desk->rim_key.n, r->frame, &fresh);
+    if (fresh)
+        ba_map_publish(&r->glows, g);
+    int want = ceil(it->round) + 1, had = __atomic_load_n(&g->want, __ATOMIC_RELAXED);
+    while (had < want && !__atomic_compare_exchange_n(&g->want, &had, want, false, __ATOMIC_RELAXED,
+                                                      __ATOMIC_RELAXED));
+    if (want > g->made && !__atomic_exchange_n(&g->queued, 1, __ATOMIC_ACQ_REL)) {
+        g->lod = it->lod;
+        memcpy(g->m, m, sizeof(m));
+        struct ba_glow **job = ba_push(&desk->glow_jobs);
+        if (job)
+            *job = g;
+        else
+            g->queued = 0;
+    }
+    return g;
+}
+
 void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w)
 {
     if (w->cast) {
@@ -1452,6 +1541,7 @@ void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_d
         struct ba_item *it = &items[i];
         double scale = pixel_scale(it->fill, it->shape->box, sharp ? 0 : sigma);
         it->lod = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, scale, false);
+        it->glow = it->round ? find_glow(desk, it, w) : NULL;
         if (!it->stroke || (w->rim && !w->fresh_rim))
             continue;
         scale = pixel_scale(it->fill, it->shape->box, sigma);
@@ -1481,7 +1571,10 @@ static void finish_draw(struct drawer *d)
     struct ba_draw *w = d->cur;
     if (!w)
         return;
-    w->cast = moving(d->t->s) && w->n && ba_letters_fit(desk, desk->items.v + w->first, w);
+    bool round = false;
+    for (int i = 0; i < w->n; i++)
+        round |= desk->items.v[w->first + i].round > 0;
+    w->cast = moving(d->t->s) && w->n && !round && ba_letters_fit(desk, desk->items.v + w->first, w);
     if (desk->ahead)
         ba_pick_lods(desk, desk->items.v + w->first, w);
     if (!w->n || desk->ahead || !fit_crop(d)) {
@@ -1504,8 +1597,11 @@ static void finish_draw(struct drawer *d)
     if (fresh) {
         w->mask->id = ba_new_id(r);
         w->fresh = true;
+        // Letters often come back, if not in the next frame; the drawings of a sign do not.
+        if (!d->text || d->box.x1 - d->box.x0 > KEPT_LETTERS || d->box.y1 - d->box.y0 > KEPT_LETTERS)
+            ba_map_brief(w->mask);
         ba_map_publish(&r->masks, w->mask);
-        if (whole && !w->cast && desk->rim_key.n && (d->want & 6) && !r->want_scene)
+        if (whole && !round && !w->cast && desk->rim_key.n && (d->want & 6) && !r->want_scene)
             find_rim(r, desk, w);
         ba_pick_lods(desk, desk->items.v + w->first, w);
     }
@@ -1582,6 +1678,11 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     d->steps = fine;
     double most = flying_steps(hypot(d->t->s->speed_x * d->t->s->screen_x,
                                      d->t->s->speed_y * d->t->s->screen_y));
+    // Text that shakes, a new line for each frame: a quarter of a pixel is not to be seen
+    // there, and the same letters are found again much more often.
+    d->text = c->drawing < 0;
+    if (d->text && d->t->s->event->Duration <= BRIEF_EVENT)
+        most = lesser(most, 4);
     d->steps_x = d->steps_y = lesser(fine, most);
     d->rim_steps = steps;
     d->cur->moves = d->t->s->speed_x > 0 || d->t->s->speed_y > 0;
@@ -1636,12 +1737,9 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     struct ba_shape *shape = ba_drawing_shape(desk, s->vclip, s->vclip_len);
     if (!shape || !shape->valid)
         return;
-    double k = drawing_unit(s->vclip_scale) / 64;
-    if (desk->ahead) {
-        ba_find_lod(desk, shape->id, 0, &shape->o, greater(s->screen_x * k, s->screen_y * k) * CLIP_DETAIL,
-                    false);
+    if (desk->ahead)
         return;
-    }
+    double k = drawing_unit(s->vclip_scale) / 64;
     struct {
         double sx, sy;
         int id, left, top, w, h, pad;
@@ -1651,15 +1749,14 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     struct ba_clip_mask *m = ba_map_get(&r->clips, &key, sizeof(key), r->frame, &fresh);
     if (!m)
         return;
+    // the shape may have been made anew since
+    __atomic_store_n(&m->src, &shape->o, __ATOMIC_RELAXED);
     sp->vclip = m;
     sp->vclip_inverse = s->vclip_inverse;
     if (!fresh)
         return;
     m->id = ba_new_id(r);
-    m->lod = ba_find_lod(desk, shape->id, 0, &shape->o, greater(key.sx, key.sy) * CLIP_DETAIL,
-                         false);
-    if (m->lod)
-        m->lod->quick = s->until <= s->now + 1 || s->event->Duration <= BRIEF_EVENT;
+    m->tol = CLIP_DETAIL;
     m->m[0][0] = key.sx;
     m->m[1][1] = key.sy;
     m->m[0][2] = key.left;

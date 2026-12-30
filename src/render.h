@@ -5,10 +5,14 @@
 #include "font.h"
 #include "map.h"
 #include "pool.h"
+#include "field.h"
 #include "raster.h"
 #include "stamp.h"
 #include "sheet.h"
 #include "sketch.h"
+
+#define LONG_TEXT 512   // drawings, and most of those are cut anew for each frame
+#define LONG_LINE 128   // points: the same of what is made from them
 
 #define BA_VEC(type) struct { type *v; int n, cap; }
 
@@ -44,6 +48,7 @@ struct ba_shape {
     int32_t advance, asc, desc;
     uint32_t id;
     bool valid;
+    signed char way;    // of all contours of a glyph without holes, see ba_outline_way()
 };
 
 struct ba_stroke {
@@ -124,11 +129,21 @@ struct ba_letter {
 
 #define BA_MOST_CASTS 16
 
+struct ba_glow {            // the distances for all faint borders of a glyph
+    struct ba_field f;
+    struct ba_lod *lod;     // only good in the frame it was set
+    double m[3][3];
+    int want, made;         // the widest border, whole pixels
+    int queued;
+};
+
 struct ba_item {
     struct ba_shape *shape;
     struct ba_stroke *stroke;
     struct ba_lod *lod, *edge_lod[2];
     struct ba_letter *letter[2];
+    struct ba_glow *glow;
+    double round;           // pixels; a faint border, from glow instead of stroke
     struct ba_letter_key key[2];
     double fill[3][3], edge[3][3];
 };
@@ -184,19 +199,19 @@ struct ba_draw {
 
 struct ba_clip_mask {
     struct ba_bitmap b;
-    struct ba_lod *lod;
-    double m[3][3];
+    const struct ba_outline *src;   // only good in the frame it was set
+    double m[3][3], tol;
     struct ba_rect crop;
     uint32_t id;
     bool ready, queued;
 };
 
 struct ba_clipped {
-    struct ba_bitmap b;
+    struct ba_bitmap b, cut;    // cut: see ba_bitmap_split()
     const struct ba_bitmap *src;
     const struct ba_clip_mask *clip;
     int dx, dy;
-    bool inverse, ready;
+    bool inverse, whole, ready;
 };
 
 struct ba_sprite {
@@ -294,6 +309,7 @@ struct ba_desk {
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
     BA_VEC(struct ba_letter *) letter_jobs;
+    BA_VEC(struct ba_glow *) glow_jobs;
     struct ba_spread spread;
 };
 
@@ -313,7 +329,7 @@ struct ass_renderer {
     uint32_t frame;
     uint32_t next_id;
 
-    struct ba_map shapes, strokes, lods, shaped, masks, rims, clips, clipped, fonts_by_name, glyph_ids, programs, letters;
+    struct ba_map glows, shapes, strokes, lods, shaped, masks, rims, clips, clipped, fonts_by_name, glyph_ids, programs, letters;
     size_t mask_limit, mask_bytes, stamp_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
@@ -333,6 +349,7 @@ struct ass_renderer {
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
     BA_VEC(struct ba_letter *) letter_jobs;
+    BA_VEC(struct ba_glow *) glow_jobs;
     BA_VEC(int) mask_jobs, rim_jobs;
     BA_VEC(struct ba_clip_mask *) clip_jobs;
     BA_VEC(struct ba_clipped *) cut_jobs;
@@ -469,7 +486,9 @@ void ba_run_shape_jobs(ASS_Renderer *r);
 void ba_run_jobs(ASS_Renderer *r);
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
                                   const struct ba_clip_mask *clip, int dx, int dy,
-                                  bool inverse);
+                                  bool inverse, bool whole);
+// Nothing but the frame and the clip shape cuts this off.
+bool ba_only_vclip(const ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_draw *d);
 void ba_run_clip_masks(ASS_Renderer *r);
 void ba_run_clips(ASS_Renderer *r);
 void ba_mask_maps(ASS_Renderer *r);

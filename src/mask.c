@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "num.h"
 #include "render.h"
 
@@ -34,7 +35,7 @@ static void drop_lod(void *v)
 
 static void drop_block(void *v)
 {
-    free(*(void **) v);
+    ba_crumb_free(*(void **) v);
 }
 
 static void drop_mask(void *v)
@@ -54,8 +55,12 @@ static void drop_clip(void *v)
 
 static void drop_clipped(void *v)
 {
-    ba_sketch_unref(((struct ba_clipped *) v)->b.sketch);
-    ba_bitmap_free(&((struct ba_clipped *) v)->b);
+    struct ba_clipped *c = v;
+    ba_sketch_unref(c->b.sketch);
+    if (c->whole)
+        ba_bitmap_free(&c->b);
+    else
+        ba_split_free(&c->b, &c->cut);
 }
 
 static void drop_rim(void *v)
@@ -87,6 +92,17 @@ static size_t rim_size(const void *v)
     return sizeof(*e) + bytes(&e->b);
 }
 
+static void drop_glow(void *v)
+{
+    ba_field_free(&((struct ba_glow *) v)->f);
+}
+
+static size_t glow_size(const void *v)
+{
+    const struct ba_glow *g = v;
+    return sizeof(*g) + (size_t) 2 * g->f.w * g->f.h + bytes(&g->f.shape);
+}
+
 static size_t clip_size(const void *v)
 {
     const struct ba_bitmap *b = &((const struct ba_clip_mask *) v)->b;
@@ -95,8 +111,9 @@ static size_t clip_size(const void *v)
 
 static size_t clipped_size(const void *v)
 {
-    const struct ba_bitmap *b = &((const struct ba_clipped *) v)->b;
-    return sizeof(struct ba_clipped) + bytes(b) + sketch_size(b->sketch);
+    const struct ba_clipped *c = v;
+    return sizeof(*c) + (c->whole ? bytes(&c->b) : (c->b.by ? c->b.room : 0) + c->b.flat_room) + bytes(&c->cut) +
+           sketch_size(c->b.sketch);
 }
 
 void ba_mask_maps(ASS_Renderer *r)
@@ -104,6 +121,7 @@ void ba_mask_maps(ASS_Renderer *r)
     ba_map_init(&r->shapes, sizeof(struct ba_shape), drop_shape, NULL);
     ba_map_init(&r->strokes, sizeof(struct ba_stroke), drop_stroke, NULL);
     ba_map_init(&r->lods, sizeof(struct ba_lod), drop_lod, NULL);
+    ba_map_init(&r->glows, sizeof(struct ba_glow), drop_glow, glow_size);
     ba_map_init(&r->letters, sizeof(struct ba_letter), ba_letter_drop, ba_letter_size);
     ba_map_init(&r->shaped, 16, drop_block, NULL);
     ba_map_init(&r->fonts_by_name, 16, NULL, NULL);
@@ -144,7 +162,7 @@ static void stroke_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
     struct ba_stroke *s = r->stroke_jobs.v[i];
-    int turn = ba_outline_turn(&s->src->o);
+    int turn = s->src->way ? s->src->way : ba_outline_turn(&s->src->o);
     s->ready = ba_stroke(s->o, &s->src->o, s->sx, s->sy, s->bx, s->by, s->tol, turn);
     if (s->ready && !turn && !s->brief)
         drop_covered_side(&r->scratch[worker], s->o);
@@ -166,6 +184,8 @@ struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,
         l->plain = plain;
         l->scale = ldexp(1, key.level);
         l->held = &r->stamp_bytes;
+        if (plain || src->n_pts >= LONG_LINE)
+            ba_map_brief(l);
         ba_map_publish(&r->lods, l);
         struct ba_lod **job = ba_push(&desk->lod_jobs);
         if (job)
@@ -262,7 +282,7 @@ static bool stamp_fill(struct ba_scratch *s, const struct ba_draw *d, struct ba_
     struct ba_cast casts[MOST_CASTS];
     struct ba_soft left = {0};
     int n = soft->on && d->n <= MOST_CASTS ? aim_all(s, casts, d, -1, soft, &left) : 0;
-    if (n <= 0 || !ba_stamp_draw(out, casts, n, ba_soft_crop(d->crop, soft)))
+    if (n <= 0 || !ba_stamp_draw(out, casts, n, ba_soft_crop(d->crop, soft), false))
         return false;
     *soft = left;
     return true;
@@ -322,7 +342,7 @@ static void border_path(struct ba_scratch *s, const struct ba_draw *d, int side)
         const struct ba_item *it = &d->items[i];
         if (it->stroke && it->stroke->ready)
             add_seen(path, it->edge_lod[side], it->edge, d);
-        else if (!side)
+        else if (!side && !it->round)
             add_seen(path, it->lod, it->fill, d);
     }
 }
@@ -368,13 +388,39 @@ static bool stamp_border(struct ba_scratch *s, const struct ba_draw *d, struct b
             return false;
     }
     for (int k = 0; k < 2; k++) {
-        if (n[k] && !ba_stamp_draw(&side[k], casts[k], n[k], crop)) {
+        if (n[k] && !ba_stamp_draw(&side[k], casts[k], n[k], crop, false)) {
             ba_bitmap_free(&side[0]);
             return false;
         }
     }
     *soft = left;
     return left.on;
+}
+
+// Of the letters that have one, see round_border() in layout.c.
+static void glow_border(const struct ba_draw *d, struct ba_bitmap *out)
+{
+    struct ba_rect all = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+    for (int i = 0; i < d->n; i++) {
+        const struct ba_item *it = &d->items[i];
+        if (!it->round || !it->glow || !it->glow->f.d)
+            continue;
+        struct ba_rect b = ba_field_box(&it->glow->f, it->round, d->crop);
+        if (b.x0 >= b.x1 || b.y0 >= b.y1)
+            continue;
+        all.x0 = b.x0 < all.x0 ? b.x0 : all.x0;
+        all.y0 = b.y0 < all.y0 ? b.y0 : all.y0;
+        all.x1 = b.x1 > all.x1 ? b.x1 : all.x1;
+        all.y1 = b.y1 > all.y1 ? b.y1 : all.y1;
+    }
+    if (all.x0 >= all.x1 || !ba_bitmap_alloc(out, all.x0, all.y0, all.x1 - all.x0, all.y1 - all.y0))
+        return;
+    memset(out->px, 0, bytes(out));
+    for (int i = 0; i < d->n; i++) {
+        const struct ba_item *it = &d->items[i];
+        if (it->round && it->glow && it->glow->f.d)
+            ba_field_draw(out, &it->glow->f, it->round, d->crop);
+    }
 }
 
 static void raster_border(struct ba_scratch *s, const struct ba_draw *d,
@@ -604,6 +650,13 @@ static bool is_small(const ASS_Renderer *r, const struct ba_draw *d)
     return d->moves && (double) (b->x1 - b->x0) * (b->y1 - b->y0) <= 0.125 * r->width * r->height;
 }
 
+bool ba_only_vclip(const ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_draw *d)
+{
+    const struct ba_rect *c = &sp->clip;
+    return !sp->clip_inverse && !sp->shift && !d->effect && c->x0 <= 0 && c->y0 <= 0 &&
+           c->x1 >= r->width && c->y1 >= r->height;
+}
+
 void ba_fit_masks(ASS_Renderer *r)
 {
     for (int i = 0; i < r->sprites.n; i++) {
@@ -613,7 +666,8 @@ void ba_fit_masks(ASS_Renderer *r)
             if (!d->mask)
                 continue;
             bool first = d->mask->area.asked != r->frame;
-            d->mask->small = (first || d->mask->small) && !sp->vclip;
+            d->mask->small = (first || d->mask->small) &&
+                             (!sp->vclip || ba_only_vclip(r, sp, d));
             ask(r, &d->mask->area, seen_box(r, sp, d));
         }
     }
@@ -689,6 +743,12 @@ static void mask_job(void *ctx, int i, int worker)
         return;
     }
     struct plan p = plan_mask(d);
+    int round = 0;
+    for (int i = 0; i < d->n; i++)
+        round += d->items[i].round > 0;
+    // the letter is only needed for the hole then, and the glow knows where it is
+    bool hollow = round && round == d->n && p.cut_edge && !p.see_fill;
+    p.fill = p.fill && !hollow;
     const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be), sharp = {0};
     const struct ba_draw fill = cropped(d, &m->area, p.soft_fill), edge = cropped(d, &m->area, true);
     s->small = s->hollow && r->small && m->small && !p.cut_edge && !p.cut_shadow;
@@ -699,7 +759,9 @@ static void mask_job(void *ctx, int i, int worker)
         struct ba_soft left = p.soft_fill ? soft : sharp;
         if (!stamp_fill(s, &fill, &m->fill, &left)) {
             fill_path(s, &fill);
+            s->lean = true;
             ba_raster_soft(s, &m->fill, fill.crop, &left);
+            s->lean = false;
         }
         ba_bitmap_blur(s, &m->fill, &left);
     }
@@ -716,12 +778,23 @@ static void mask_job(void *ctx, int i, int worker)
             box_path(s, d);
             ba_raster_soft(s, &m->border, edge.crop, &left);
         } else {
-            raster_border(s, &edge, &m->border, &left);
+            if (round < d->n)
+                raster_border(s, &edge, &m->border, &left);
+            if (round) {
+                struct ba_bitmap glow = {0};
+                glow_border(&edge, &glow);
+                ba_bitmap_join(&m->border, &glow);
+                ba_bitmap_free(&glow);
+            }
         }
         if (!d->rim && !d->cast)
             ba_bitmap_blur(s, &m->border, &left);
     }
 
+    for (int i = 0; hollow && i < d->n; i++) {
+        if (d->items[i].glow && d->items[i].glow->f.d)
+            ba_bitmap_cut(&m->border, &d->items[i].glow->f.shape);
+    }
     if (p.cut_edge && !p.in_shadow)
         ba_bitmap_cut(&m->border, &m->fill);
     if (p.see_shadow) {
@@ -761,10 +834,10 @@ static void clip_job(void *ctx, int i, int worker)
     ASS_Renderer *r = ctx;
     struct ba_clip_mask *m = r->clip_jobs.v[i];
     struct ba_scratch *s = &r->scratch[worker];
-    add_lod(clean_path(s), m->lod, m->m, 0, 0);
+    ba_path_near(clean_path(s), m->src, m->m, m->tol, &m->crop);
     struct ba_rect at;
     if (!r->want_scene) {
-        ba_raster(s, &m->b, m->crop);
+        ba_raster_clip(s, &m->b, m->crop);
     } else if (ba_sketch_bounds(&s->path, m->crop, &at)) {
         struct ba_sketch *k = ba_sketch_new();
         if (k && ba_sketch_path(k, 0, 0, s, &at)) {
@@ -779,6 +852,19 @@ static void clip_job(void *ctx, int i, int worker)
     m->ready = true;
 }
 
+static void glow_job(void *ctx, int i, int worker)
+{
+    ASS_Renderer *r = ctx;
+    struct ba_glow *g = r->glow_jobs.v[i];
+    struct ba_scratch *s = &r->scratch[worker];
+    ba_field_free(&g->f);
+    s->path.n = s->path.n_ends = 0;
+    if (g->lod && g->lod->ready && ba_path_add(&s->path, &g->lod->path, g->m))
+        ba_field_make(s, &g->f, g->want);
+    g->made = g->want;
+    g->queued = 0;
+}
+
 void ba_run_shape_jobs(ASS_Renderer *r)
 {
     ba_pool_run(r->pool, stroke_job, r, r->stroke_jobs.n);
@@ -786,7 +872,12 @@ void ba_run_shape_jobs(ASS_Renderer *r)
     ba_pool_run(r->pool, ba_letter_job, r, r->letter_jobs.n);
     for (int i = 0; i < r->letter_jobs.n; i++)
         r->mask_bytes += ba_letter_size(r->letter_jobs.v[i]);
-    r->stroke_jobs.n = r->lod_jobs.n = r->letter_jobs.n = 0;
+    for (int i = 0; i < r->glow_jobs.n; i++)
+        r->mask_bytes -= r->glow_jobs.v[i]->made ? glow_size(r->glow_jobs.v[i]) : 0;
+    ba_pool_run(r->pool, glow_job, r, r->glow_jobs.n);
+    for (int i = 0; i < r->glow_jobs.n; i++)
+        r->mask_bytes += glow_size(r->glow_jobs.v[i]);
+    r->stroke_jobs.n = r->lod_jobs.n = r->letter_jobs.n = r->glow_jobs.n = 0;
 }
 
 static void clear_grown(ASS_Renderer *r)
@@ -839,13 +930,14 @@ void ba_run_clip_masks(ASS_Renderer *r)
 
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
                                   const struct ba_clip_mask *clip, int dx, int dy,
-                                  bool inverse)
+                                  bool inverse, bool whole)
 {
+    whole |= !r->small || r->want_scene || r->threads != 1;
     struct {
         uint64_t id;
         uint32_t clip;
-        int dx, dy, inverse;
-    } key = {id, clip->id, dx, dy, inverse};
+        int dx, dy, how;
+    } key = {id, clip->id, dx, dy, inverse | whole << 1};
     bool fresh;
     struct ba_clipped *c = ba_map_get(&r->clipped, &key, sizeof(key), r->frame, &fresh);
     if (fresh) {
@@ -854,6 +946,7 @@ struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, 
         c->dx = dx;
         c->dy = dy;
         c->inverse = inverse;
+        c->whole = whole;
         ba_map_publish(&r->clipped, c);
         struct ba_clipped **job = ba_push(&r->cut_jobs);
         if (job)
@@ -899,12 +992,16 @@ static void sketch_cut(struct ba_clipped *c)
 
 static void cut_job(void *ctx, int i, int worker)
 {
-    (void) worker;
     ASS_Renderer *r = ctx;
     struct ba_clipped *c = r->cut_jobs.v[i];
     if (r->want_scene) {
         sketch_cut(c);
         c->ready = true;
+        return;
+    }
+    if (!c->whole) {
+        c->ready = ba_bitmap_split(&r->scratch[worker], &c->b, &c->cut, c->src, &c->clip->b,
+                                   -c->dx, -c->dy, c->inverse);
         return;
     }
     c->ready = ba_bitmap_mul(&c->b, c->src, &c->clip->b, -c->dx, -c->dy, c->inverse);

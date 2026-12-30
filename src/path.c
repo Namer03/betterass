@@ -2,16 +2,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "cpu.h"
 #include "raster.h"
+#include "spare.h"
 
 #define DETAIL 0.12
 
 void ba_path_free(struct ba_path *p)
 {
-    free(p->x);
-    free(p->y);
-    free(p->end);
+    ba_crumb_free(p->x);
+    ba_crumb_free(p->y);
+    ba_crumb_free(p->end);
     *p = (struct ba_path) {0};
 }
 
@@ -19,9 +21,9 @@ bool ba_path_room(struct ba_path *p, int points, int ends)
 {
     if (points > p->cap) {
         int cap = p->cap * 2 > points ? p->cap * 2 : points;
-        float *x = realloc(p->x, cap * sizeof(*x));
+        float *x = ba_crumb_resize(p->x, cap * sizeof(*x));
         p->x = x ? x : p->x;
-        float *y = realloc(p->y, cap * sizeof(*y));
+        float *y = ba_crumb_resize(p->y, cap * sizeof(*y));
         p->y = y ? y : p->y;
         if (!x || !y)
             return false;
@@ -29,7 +31,7 @@ bool ba_path_room(struct ba_path *p, int points, int ends)
     }
     if (ends > p->cap_ends) {
         int cap = p->cap_ends * 2 > ends ? p->cap_ends * 2 : ends;
-        int *end = realloc(p->end, cap * sizeof(*end));
+        int *end = ba_crumb_resize(p->end, cap * sizeof(*end));
         if (!end)
             return false;
         p->end = end;
@@ -173,11 +175,16 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
     double tol = DETAIL / scale;
     struct ba_lines l = {0};
     bool ok = ba_flatten(&l, o, m, quick ? tol : tol / 2);
-    uint8_t *keep = malloc(l.n + 2);
-    struct range *stack = malloc((l.n + 4) * sizeof(*stack));
-    float *x = malloc(2 * (l.n + 1) * sizeof(*x)), *y = x + l.n + 1;
+    // all lists for the moment in one piece
+    int n = l.n + 4;
+    size_t room;
+    float *x = (float *) ba_spare_get(n * (4 * sizeof(*x) + sizeof(struct range) + 1), &room);
+    float *y = x + n;
+    struct ba_path all = {.x = y + n, .y = y + 2 * n, .cap = n};
+    struct range *stack = (struct range *) (y + 3 * n);
+    uint8_t *keep = (uint8_t *) (stack + n);
     const struct ba_line *v = l.v;
-    ok = ok && keep && stack && x;
+    ok = ok && x;
     for (int i = 0, from = 0; ok && i < l.n; i++) {
         x[i - from] = v[i].x0;
         y[i - from] = v[i].y0;
@@ -187,20 +194,93 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
         int n = i + 1 - from;
         x[n] = v[i].x1;
         y[n] = v[i].y1;
-        ok = add_contour(out, x, y, n, tol, keep, quick ? NULL : stack);
+        ok = add_contour(&all, x, y, n, tol, keep, quick ? NULL : stack);
         from = i + 1;
     }
-    if (ok && out->n) {
-        float *fx = realloc(out->x, out->n * sizeof(*fx)), *fy = realloc(out->y, out->n * sizeof(*fy));
-        out->x = fx ? fx : out->x;
-        out->y = fy ? fy : out->y;
-        out->cap = out->n;
+    ok = ok && ba_path_room(out, out->n + all.n, out->n_ends + all.n_ends);
+    if (ok && all.n) {
+        memcpy(out->x + out->n, all.x, all.n * sizeof(*x));
+        memcpy(out->y + out->n, all.y, all.n * sizeof(*x));
+        for (int i = 0; i < all.n_ends; i++)
+            out->end[out->n_ends++] = out->n + all.end[i];
+        out->n += all.n;
     }
-    free(l.v);
-    free(keep);
-    free(stack);
-    free(x);
+    ba_crumb_free(all.end);
+    ba_lines_free(&l);
+    if (x)
+        ba_spare_put((uint8_t *) x, room);
     return ok;
+}
+
+static bool add_point(void *ctx, struct ba_dvec p)
+{
+    struct ba_path *out = ctx;
+    if (!ba_path_room(out, out->n + 1, out->n_ends + 1))
+        return false;
+    out->x[out->n] = p.x;
+    out->y[out->n++] = p.y;
+    return true;
+}
+
+bool ba_path_near(struct ba_path *out, const struct ba_outline *o, double m[3][3], double tol,
+                  const struct ba_rect *crop)
+{
+    // a pixel more on each side, for rounding
+    double x0 = crop->x0 - 1, x1 = crop->x1 + 1, y0 = crop->y0 - 1, y1 = crop->y1 + 1;
+    double sx = m[0][0] / m[2][2], dx = m[0][2] / m[2][2];
+    double sy = m[1][1] / m[2][2], dy = m[1][2] / m[2][2];
+    struct ba_dvec p[4], start = {0};
+    int side[4], start_side = 0;
+    int first = 0, at = 0, from = out->n;
+    int aside = 0;      // the sides that all since the last point added is on
+    for (int i = 0; i < o->n_segs; i++) {
+        int kind = o->segs[i] & SEG_COUNT;
+        bool end = o->segs[i] & SEG_END;
+        for (int k = at == first ? 0 : 1; k <= kind; k++) {
+            if (end && k == kind) {
+                p[k] = start;
+                side[k] = start_side;
+                continue;
+            }
+            const struct ba_vec *v = &o->pts[at + k];
+            p[k] = (struct ba_dvec) {v->x * sx + dx, v->y * sy + dy};
+            side[k] = (p[k].x < x0) | (p[k].x > x1) << 1 | (p[k].y < y0) << 2 | (p[k].y > y1) << 3;
+            if (k)
+                continue;
+            start = p[0];
+            start_side = side[0];
+            if (!add_point(out, start))
+                return false;
+        }
+        int all = side[0];
+        for (int k = 1; k <= kind; k++)
+            all &= side[k];
+        if (aside & all) {
+            aside &= all;
+        } else {
+            if ((aside && !add_point(out, p[0])) ||
+                (!all && !ba_walk(p, kind, tol, add_point, out)))
+                return false;
+            aside = all;
+        }
+        p[0] = p[kind];
+        side[0] = side[kind];
+        at += kind;
+        if (!end)
+            continue;
+        // it closes by itself, and two points hold nothing
+        if (!aside && out->n > from + 1)
+            out->n--;
+        if (out->n < from + 3)
+            out->n = from;
+        else
+            out->end[out->n_ends++] = out->n;
+        from = out->n;
+        first = at;
+        aside = 0;
+    }
+    out->n = from;
+    return true;
 }
 
 KERNEL("avx2,fma", void, affine,

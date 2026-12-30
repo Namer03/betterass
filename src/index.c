@@ -116,16 +116,35 @@ static void insert(struct ba_index *x, const ASS_Event *events, int i)
     refresh_ends(x, events, at, x->n);
 }
 
+// The same for many that do not go to the end, as after a jump back: each on its own would
+// move everything behind it, tens of thousands of lines for each new one.
+static bool merge(struct ba_index *x, const ASS_Event *events, int n)
+{
+    int had = x->n, more = n - had, old = had - 1, at = n - 1;
+    struct keyed *room = malloc(2 * (size_t) more * sizeof(*room));
+    if (!room)
+        return false;
+    for (int i = 0; i < more; i++)
+        room[i] = (struct keyed) {(uint64_t) events[had + i].Start ^ 1ull << 63, had + i};
+    const struct keyed *sorted = sort_keyed(room, room + more, more);
+    for (int i = more - 1; i >= 0; at--) {
+        if (old >= 0 && events[x->order[old]].Start > events[sorted[i].i].Start)
+            x->order[at] = x->order[old--];
+        else
+            x->order[at] = sorted[i--].i;
+    }
+    free(room);
+    x->n = n;
+    refresh_ends(x, events, at + 1, n);
+    return true;
+}
+
 #define LOOK_AT 256
 
 static bool update(struct ba_index *x, const ASS_Track *t)
 {
     if (!x->order || x->generation != t->parser_priv->generation || x->n > t->n_events ||
         t->n_events > x->leaves)
-        return rebuild(x, t);
-    // many that do not go to the end
-    if (t->n_events - x->n > 64 && (!x->n || t->events[x->n].Start + 10000 <
-                                             t->events[x->order[x->n - 1]].Start))
         return rebuild(x, t);
     // players also swap the lines of small tracks without a word
     // Players that read a file bit by bit add lines all the time: tens of thousands are
@@ -139,6 +158,9 @@ static bool update(struct ba_index *x, const ASS_Track *t)
     if (!still_true(x, t->events, from, to))
         return rebuild(x, t);
     x->checked = true;
+    if (t->n_events - x->n > 4 && x->n &&
+        t->events[x->n].Start < t->events[x->order[x->n - 1]].Start)
+        return merge(x, t->events, t->n_events) || rebuild(x, t);
     while (x->n < t->n_events)
         insert(x, t->events, x->n);
     return true;

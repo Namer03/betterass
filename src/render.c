@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "index.h"
 #include "num.h"
 #include "render.h"
@@ -22,8 +23,8 @@
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
 #define KEEP_BRIEF 2
-#define COUNTED 5
-#define SWEEPS 10
+#define COUNTED 6
+#define SWEEPS 11
 #define SPARE_FRAMES 64
 #define FORGET_FRAMES 240
 #define FORGET_LINES 60     // signs drawn frame by frame have new lines all the time
@@ -51,6 +52,8 @@ static struct ba_program **program_of(ASS_Renderer *r, const char *text)
     struct ba_program **slot = ba_map_get(&r->programs, text, len + 1,
                                           r->frame, &fresh);
     if (fresh) {
+        if (len >= LONG_TEXT)
+            ba_map_brief(slot);
         *slot = ba_compile(ba_map_key(&r->programs, slot), len);
         ba_map_publish(&r->programs, slot);
     }
@@ -107,10 +110,10 @@ static uint64_t fold(uint64_t h, const void *data, size_t len)
 static void free_kept(struct ba_kept **k)
 {
     if (*k) {
-        free((*k)->draws);
-        free((*k)->looks.v);
+        ba_crumb_free((*k)->draws);
+        ba_crumb_free((*k)->looks.v);
     }
-    free(*k);
+    ba_crumb_free(*k);
     *k = NULL;
 }
 
@@ -162,7 +165,7 @@ static struct ba_kept *kept_of(ASS_Renderer *r, const ASS_Event *e)
         return NULL;
     struct ba_kept *k = r->kept.v[i];
     if (!k)
-        k = r->kept.v[i] = calloc(1, sizeof(*k));
+        k = r->kept.v[i] = ba_crumb_zero(sizeof(*k));
     if (!k)
         return NULL;
     size_t same = offsetof(ASS_Event, render_priv);
@@ -171,7 +174,7 @@ static struct ba_kept *kept_of(ASS_Renderer *r, const ASS_Event *e)
         k->live = k->posed = false;
         k->prog = NULL;
     }
-    if (r->frame - k->seen > KEEP_FRAMES)
+    if (r->frame - k->seen > KEEP_BRIEF)        // it may be gone
         k->prog = NULL;
     if (k->prog)
         ba_map_touch(k->prog, r->frame);
@@ -243,7 +246,7 @@ static void keep(struct ba_desk *desk, struct ba_kept *k, const struct ba_eval *
     if (s->until <= r->now + 1 && (sp->varies || sp->sheet))
         return;
     if (sp->n > k->cap) {
-        struct ba_draw *d = realloc(k->draws, sp->n * sizeof(*d));
+        struct ba_draw *d = ba_crumb_resize(k->draws, sp->n * sizeof(*d));
         if (!d)
             return;
         k->draws = d;
@@ -261,8 +264,15 @@ static void keep(struct ba_desk *desk, struct ba_kept *k, const struct ba_eval *
     k->until = s->until;
     k->used = r->frame;
     k->live = s->until > r->now + 1;
-    if (sp->varies || sp->sheet || !ba_vec_reserve(&k->looks, desk->looks.n, sizeof(*k->looks.v)))
+    if (sp->varies || sp->sheet)
         return;
+    if (desk->looks.n > k->looks.cap) {
+        struct ba_look *v = ba_crumb_resize(k->looks.v, desk->looks.n * sizeof(*v));
+        if (!v)
+            return;
+        k->looks.v = v;
+        k->looks.cap = desk->looks.n;
+    }
     memcpy(k->looks.v, desk->looks.v, desk->looks.n * sizeof(*k->looks.v));
     k->looks.n = desk->looks.n;
     k->pose = ba_pose_of(s);
@@ -405,6 +415,7 @@ static void gather_jobs(ASS_Renderer *r)
         GATHER(stroke_jobs)
         GATHER(lod_jobs)
         GATHER(letter_jobs)
+        GATHER(glow_jobs)
     }
 }
 
@@ -414,7 +425,7 @@ static void clear_desks(ASS_Renderer *r, bool ahead)
         struct ba_desk *desk = &r->desks[i];
         desk->ahead = ahead;
         desk->items.n = desk->draws.n = desk->sprites.n = 0;
-        desk->stroke_jobs.n = desk->lod_jobs.n = desk->letter_jobs.n = 0;
+        desk->stroke_jobs.n = desk->lod_jobs.n = desk->letter_jobs.n = desk->glow_jobs.n = 0;
     }
 }
 
@@ -858,7 +869,7 @@ static struct ba_clipped *clip_surface(ASS_Renderer *r, const struct ba_sprite *
                                        const struct ba_draw *d, const struct surface *s)
 {
     return ba_clip_bitmap(r, s->b, (uint64_t) d->mask->id << 2 | s->id, sp->vclip,
-                          s->dx, s->dy, sp->vclip_inverse);
+                          s->dx, s->dy, sp->vclip_inverse, !ba_only_vclip(r, sp, d));
 }
 
 static void need_clip(ASS_Renderer *r, struct ba_clip_mask *m, const struct surface *s)
@@ -938,6 +949,7 @@ static void draw_layer(ASS_Renderer *r, const struct ba_sprite *sp, enum layer l
             const struct ba_clipped *clip = clip_surface(r, sp, d, &s);
             if (!clip || !clip->ready)
                 continue;
+            draw_bitmap(r, sp, &clip->cut, s.dx, s.dy, c, brk, types[layer]);
             s.b = &clip->b;
         }
         draw_bitmap(r, sp, s.b, s.dx, s.dy, c, brk, types[layer]);
@@ -1103,18 +1115,20 @@ static void sweep_map(void *ctx, int i, int worker)
     struct sweep *s = ctx;
     ASS_Renderer *r = s->r;
     struct ba_map *maps[SWEEPS] = {
-        &r->masks, &r->rims, &r->clips, &r->clipped, &r->letters,
+        &r->masks, &r->rims, &r->clips, &r->clipped, &r->letters, &r->glows,
         &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
     };
     if (i < COUNTED) {
-        uint32_t brief = maps[i] == &r->letters ? s->age : KEEP_BRIEF;
-        s->freed[i] = ba_map_tidy_brief(maps[i], r->frame, s->age, brief, 2);
+        s->freed[i] = maps[i] == &r->masks ?
+            ba_map_tidy_marked(maps[i], r->frame, s->age, KEEP_BRIEF, 2) :
+            ba_map_tidy_brief(maps[i], r->frame, s->age,
+                              maps[i] == &r->letters ? s->age : KEEP_BRIEF, 2);
         return;
     }
     uint32_t limit = maps[i] == &r->programs ? PROGRAM_LIMIT : r->shape_limit, n = maps[i]->n;
     uint32_t age = n > limit ? KEEP_FRAMES : n > limit / 2 ? 8 * KEEP_FRAMES :
                    maps[i] == &r->programs ? FORGET_LINES : FORGET_FRAMES;
-    ba_map_tidy(maps[i], r->frame, age, 64);
+    ba_map_tidy_marked(maps[i], r->frame, age, KEEP_BRIEF, 16);
 }
 
 static void trim_caches(ASS_Renderer *r)
@@ -1123,6 +1137,7 @@ static void trim_caches(ASS_Renderer *r)
         ba_map_clear(&r->masks);
         ba_map_clear(&r->rims);
         ba_map_clear(&r->letters);
+        ba_map_clear(&r->glows);
         ba_map_clear(&r->clips);
         ba_map_clear(&r->clipped);
         ba_map_clear(&r->strokes);
@@ -1150,6 +1165,7 @@ static void trim_caches(ASS_Renderer *r)
         r->mask_bytes = ba_map_trim(&r->masks, r->mask_limit / 2, r->frame);
         r->mask_bytes += ba_map_trim(&r->rims, r->mask_limit / 8, r->frame);
         r->mask_bytes += ba_map_trim(&r->letters, r->mask_limit / 4, r->frame);
+        r->mask_bytes += ba_map_trim(&r->glows, r->mask_limit / 8, r->frame);
         r->mask_bytes += ba_map_trim(&r->clips, r->mask_limit / 8, r->frame);
         r->mask_bytes += ba_map_trim(&r->clipped, r->mask_limit / 4, r->frame);
         r->trimmed = r->frame;
@@ -1163,7 +1179,7 @@ static bool grow_maps(ASS_Renderer *r)
 {
     struct ba_map *maps[] = {
         &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->masks, &r->rims, &r->clips, &r->clipped,
-        &r->fonts_by_name, &r->glyph_ids, &r->programs, &r->letters,
+        &r->fonts_by_name, &r->glyph_ids, &r->programs, &r->letters, &r->glows,
     };
     for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
         if (!ba_map_grow(maps[i]))
@@ -1405,7 +1421,7 @@ static void free_desk(struct ba_desk *d)
     void *lists[] = {
         d->looks.v, d->cells.v, d->drawings.v, d->glyphs.v, d->lines.v, d->text.v,
         d->levels.v, d->bidi.v, d->order.v, d->breaks.v, d->key.v, d->rim_key.v, d->items.v, d->draws.v,
-        d->sprites.v, d->stroke_jobs.v, d->lod_jobs.v, d->letter_jobs.v,
+        d->sprites.v, d->stroke_jobs.v, d->lod_jobs.v, d->letter_jobs.v, d->glow_jobs.v,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
         free(lists[i]);
@@ -1426,7 +1442,7 @@ void ass_renderer_done(ASS_Renderer *r)
     free(r->scratch);
     struct ba_map *maps[] = {
         &r->masks, &r->rims, &r->clips, &r->clipped, &r->strokes, &r->lods, &r->shapes,
-        &r->shaped, &r->fonts_by_name, &r->glyph_ids, &r->programs, &r->letters,
+        &r->shaped, &r->fonts_by_name, &r->glyph_ids, &r->programs, &r->letters, &r->glows,
     };
     for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
         ba_map_free(maps[i]);
@@ -1434,7 +1450,7 @@ void ass_renderer_done(ASS_Renderer *r)
         free_desk(&r->desks[i]);
     void *lists[] = {
         r->desks, r->pending.v, r->draws.v, r->sprites.v,
-        r->stroke_jobs.v, r->lod_jobs.v, r->letter_jobs.v, r->mask_jobs.v, r->rim_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
+        r->stroke_jobs.v, r->lod_jobs.v, r->letter_jobs.v, r->glow_jobs.v, r->mask_jobs.v, r->rim_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
         r->active.v, r->images[0].v, r->images[1].v, r->marks[0].v, r->marks[1].v,
         r->pictures[0].v, r->pictures[1].v, r->slots.v, r->given.v, r->solid,
         r->kept.v, r->user_style.FontName,

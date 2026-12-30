@@ -1,11 +1,14 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "crumb.h"
 #include "spare.h"
 #include "sys.h"
 
 #define ALIGN 64
+#define LEAST_LIST 4096
 #define SMALLEST 9
 #define PAGED ((size_t) 1 << 16)
 #define STEPS 4
@@ -50,13 +53,43 @@ void ba_spare_source(void *(*get)(size_t size), int (*give)(void *px, size_t siz
     __atomic_store_n(&app_get, get, __ATOMIC_RELEASE);
 }
 
+// A crumb whose pixels begin on a line of the cache; the byte before them says how far in.
+static void *small_room(size_t size)
+{
+    uint8_t *p = ba_crumb_get(size + ALIGN);
+    if (!p)
+        return NULL;
+    size_t in = ALIGN - (uintptr_t) p % ALIGN;
+    p[in - 1] = in;
+    return p + in;
+}
+
+static void free_small_room(uint8_t *px)
+{
+    ba_crumb_free(px - px[-1]);
+}
+
+void *ba_spare_pages(size_t size, bool ours)
+{
+    void *(*get)(size_t) = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    void *px = get && !ours ? get(size) : NULL;
+    return px ? px : ba_pages_alloc(size);
+}
+
+void ba_spare_pages_free(void *px, size_t size)
+{
+    int (*give)(void *, size_t) = __atomic_load_n(&app_give, __ATOMIC_ACQUIRE);
+    if (!give || !give(px, size))
+        ba_pages_free(px, size);
+}
+
 static void *get_room(size_t size)
 {
     void *(*get)(size_t) = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
     void *px = get && size >= APP_FROM ? get(size) : NULL;
     if (px)
         return px;
-    return size < PAGED ? ba_aligned_alloc(ALIGN, size) : ba_pages_alloc(size);
+    return size < PAGED ? small_room(size) : ba_pages_alloc(size);
 }
 
 static void free_room(void *px, size_t size)
@@ -65,7 +98,7 @@ static void free_room(void *px, size_t size)
     if (give && size >= APP_FROM && give(px, size))
         return;
     if (size < PAGED)
-        ba_aligned_free(px);
+        free_small_room(px);
     else
         ba_pages_free(px, size);
 }
@@ -104,6 +137,7 @@ void ba_spare_close(void)
             spares.list[c] = NULL;
             spares.cap[c] = 0;
         }
+        ba_crumb_trim();
     }
     pthread_mutex_unlock(&spares.lock);
 }
@@ -176,4 +210,22 @@ void ba_spare_put(uint8_t *px, size_t room)
     pthread_mutex_unlock(&spares.lock);
     if (!keep)
         free_room(px, class_size(c));
+}
+
+bool ba_spare_grow(void *list, size_t *room, size_t need, size_t used)
+{
+    if (need <= *room)
+        return true;
+    void **slot = list;
+    size_t got, want = need > 2 * *room ? need : 2 * *room;
+    uint8_t *px = ba_spare_get(want > LEAST_LIST ? want : LEAST_LIST, &got);
+    if (!px)
+        return false;
+    if (used)
+        memcpy(px, *slot, used);
+    if (*slot)
+        ba_spare_put(*slot, *room);
+    *slot = px;
+    *room = got;
+    return true;
 }

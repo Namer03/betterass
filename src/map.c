@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crumb.h"
 #include "map.h"
 
 #define MIN_SLOTS 4096
@@ -35,6 +36,25 @@ uint64_t ba_hash(const void *data, size_t len)
     uint64_t tail = 0;
     memcpy(&tail, p, len);
     return mix(h, tail);
+}
+
+uint64_t ba_hash_other(const void *data, size_t len)
+{
+    typedef uint32_t words __attribute__((vector_size(16)));
+    const uint8_t *p = data;
+    words sum = {5, 6, 7, 8}, v;
+    uint64_t h = ~(uint64_t) len;
+    for (; len >= 16; p += 16, len -= 16) {
+        memcpy(&v, p, 16);
+        sum = (sum + v) * 0x85ebca6bu;
+        sum ^= sum >> 13;
+    }
+    v = (words) {0};
+    memcpy(&v, p, len);
+    sum = (sum + v) * 0x85ebca6bu;
+    uint64_t half[2];
+    memcpy(half, &sum, 16);
+    return mix(mix(h, half[1]), half[0]);
 }
 
 static char *node_key(const struct ba_map *map, struct ba_node *n)
@@ -99,7 +119,7 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
     pthread_mutex_t *lock = &map->locks[hash % BA_MAP_LOCKS];
     pthread_mutex_lock(lock);
     value = find(map, hash, key, len, now);
-    struct ba_node *n = value ? NULL : calloc(1, sizeof(*n) + map->value_size + len);
+    struct ba_node *n = value ? NULL : ba_crumb_zero(sizeof(*n) + map->value_size + len);
     if (!n) {
         pthread_mutex_unlock(lock);
         return value;
@@ -133,6 +153,13 @@ void ba_map_touch(void *value, uint32_t now)
         __atomic_store_n(used, now, __ATOMIC_RELAXED);
 }
 
+// Large, and most likely for this frame only: with a drawing cut anew for each frame, all
+// that is kept for later is memory that the next frame cannot have.
+void ba_map_brief(void *value)
+{
+    ((struct ba_node *) value - 1)->brief = true;
+}
+
 static size_t weight(const struct ba_map *map, struct ba_node *n)
 {
     return map->size ? map->size(n + 1) : 1;
@@ -153,7 +180,7 @@ static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
             *link = n->next;
             if (map->drop)
                 map->drop(n + 1);
-            free(n);
+            ba_crumb_free(n);
             map->n--;
         }
     }
@@ -165,8 +192,8 @@ size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t shar
     return ba_map_tidy_brief(map, now, age, age, share);
 }
 
-size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
-                         uint32_t share)
+static size_t tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief, bool marked,
+                   uint32_t share)
 {
     size_t freed = 0;
     if (!map->n)
@@ -175,10 +202,12 @@ size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_
     map->cursor += count;
     struct ba_node **slots = map->slots;
     for (uint32_t i = 0; i < count; i++) {
+        __builtin_prefetch(slots[(cursor + 6) & mask]);
         struct ba_node **link = &slots[cursor++ & mask];
         while (*link) {
             struct ba_node *n = *link;
-            uint32_t idle = now - n->used, earned = brief + 4 * (n->used - n->born);
+            uint32_t idle = now - n->used;
+            uint32_t earned = (marked && !n->brief ? age : brief) + 4 * (n->used - n->born);
             if (idle <= age && idle <= earned) {
                 link = &n->next;
                 continue;
@@ -187,11 +216,23 @@ size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_
             *link = n->next;
             if (map->drop)
                 map->drop(n + 1);
-            free(n);
+            ba_crumb_free(n);
             map->n--;
         }
     }
     return freed;
+}
+
+size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
+                         uint32_t share)
+{
+    return tidy(map, now, age, brief, false, share);
+}
+
+size_t ba_map_tidy_marked(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
+                          uint32_t share)
+{
+    return tidy(map, now, age, brief, true, share);
 }
 
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now)
@@ -210,7 +251,7 @@ void ba_map_clear(struct ba_map *map)
             next = n->next;
             if (map->drop)
                 map->drop(n + 1);
-            free(n);
+            ba_crumb_free(n);
         }
     }
     free(map->slots);
